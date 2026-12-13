@@ -252,7 +252,7 @@ func TestSynthesizeAuthFile_AppliesAndValidatesWeight(t *testing.T) {
 	}
 }
 
-func TestFileSynthesizer_Synthesize_CodexAuthFileUserAgentOverride(t *testing.T) {
+func TestFileSynthesizer_Synthesize_CodexAuthFileDoesNotProjectUserAgent(t *testing.T) {
 	tempDir := t.TempDir()
 
 	authData := map[string]any{
@@ -282,8 +282,8 @@ func TestFileSynthesizer_Synthesize_CodexAuthFileUserAgentOverride(t *testing.T)
 		t.Fatalf("expected 1 auth, got %d", len(auths))
 	}
 
-	if got := auths[0].Attributes["header:User-Agent"]; got != "my-codex-client/1.0" {
-		t.Fatalf("header:User-Agent = %q, want %q", got, "my-codex-client/1.0")
+	if got := auths[0].Attributes["header:User-Agent"]; got != "" {
+		t.Fatalf("header:User-Agent = %q, want empty", got)
 	}
 }
 
@@ -743,6 +743,45 @@ func TestFileSynthesizer_Synthesize_OAuthExcludedModelsMerged(t *testing.T) {
 	want := "custom-model,model-b,shared"
 	if got != want {
 		t.Fatalf("expected excluded_models %q, got %q", want, got)
+	}
+}
+
+func TestFileSynthesizer_Synthesize_PerAuthModelAliases(t *testing.T) {
+	tempDir := t.TempDir()
+	authData := map[string]any{
+		"type": "codex",
+		"model_aliases": []map[string]any{
+			{"name": " gpt-5.6-sol ", "alias": " gpt-5.6 ", "fork": true},
+			{"name": "gpt-5.6-sol", "alias": "gpt-5.6(max)", "reasoning-effort": map[string]string{"max": "xhigh"}},
+		},
+	}
+	data, _ := json.Marshal(authData)
+	if errWriteFile := os.WriteFile(filepath.Join(tempDir, "codex.json"), data, 0644); errWriteFile != nil {
+		t.Fatalf("failed to write auth file: %v", errWriteFile)
+	}
+
+	auths, errSynthesize := NewFileSynthesizer().Synthesize(&SynthesisContext{
+		Config:      &config.Config{},
+		AuthDir:     tempDir,
+		Now:         time.Now(),
+		IDGenerator: NewStableIDGenerator(),
+	})
+	if errSynthesize != nil {
+		t.Fatalf("unexpected error: %v", errSynthesize)
+	}
+	if len(auths) != 1 {
+		t.Fatalf("expected 1 auth, got %d", len(auths))
+	}
+
+	aliases := coreauth.OAuthModelAliasesFromAttributes(auths[0].Attributes)
+	if len(aliases) != 2 {
+		t.Fatalf("per-auth aliases = %#v, want 2 entries", aliases)
+	}
+	if aliases[0].Name != "gpt-5.6-sol" || aliases[0].Alias != "gpt-5.6" || !aliases[0].Fork {
+		t.Fatalf("first alias = %#v", aliases[0])
+	}
+	if aliases[1].Alias != "gpt-5.6(max)" || aliases[1].ReasoningEffort["max"] != "xhigh" {
+		t.Fatalf("second alias = %#v", aliases[1])
 	}
 }
 

@@ -681,7 +681,7 @@ func TestCodexExecutorExecuteStream_ResponseFailedBeforePayloadReturnsStatusErro
 	}
 }
 
-func TestCodexExecutorExecuteStream_RetriesGenericResponseFailedBeforePayload(t *testing.T) {
+func TestCodexExecutorExecuteStream_SurfacesGenericResponseFailedWithoutReplay(t *testing.T) {
 	var upstreamCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls++
@@ -711,49 +711,20 @@ func TestCodexExecutorExecuteStream_RetriesGenericResponseFailedBeforePayload(t 
 		t.Fatalf("ExecuteStream error: %v", err)
 	}
 
-	var received bytes.Buffer
+	var streamErr error
 	for chunk := range result.Chunks {
 		if chunk.Err != nil {
-			t.Fatalf("stream chunk error: %v", chunk.Err)
+			streamErr = chunk.Err
 		}
-		_, _ = received.Write(chunk.Payload)
+		if bytes.Contains(chunk.Payload, []byte("response.completed")) {
+			t.Fatal("unexpected completion after upstream failure")
+		}
 	}
-	if upstreamCalls != 2 {
-		t.Fatalf("upstream calls = %d, want 2", upstreamCalls)
+	if streamErr == nil || !strings.Contains(streamErr.Error(), "temporary upstream failure") {
+		t.Fatalf("stream error = %v", streamErr)
 	}
-	if strings.Contains(received.String(), "response.failed") {
-		t.Fatalf("retryable response.failed leaked downstream: %q", received.String())
-	}
-	if !strings.Contains(received.String(), "response.completed") {
-		t.Fatalf("missing completed response: %q", received.String())
-	}
-}
-
-func TestCodexResponseFailedEventIsRetryableFollowsOfficialClassification(t *testing.T) {
-	tests := []struct {
-		name      string
-		errorJSON string
-		retryable bool
-	}{
-		{name: "generic", errorJSON: `{"type":"server_error","message":"temporary failure"}`, retryable: true},
-		{name: "context", errorJSON: `{"code":"context_length_exceeded"}`, retryable: false},
-		{name: "quota", errorJSON: `{"code":"insufficient_quota"}`, retryable: false},
-		{name: "usage not included", errorJSON: `{"code":"usage_not_included"}`, retryable: false},
-		{name: "cyber policy", errorJSON: `{"code":"cyber_policy"}`, retryable: false},
-		{name: "invalid prompt", errorJSON: `{"code":"invalid_prompt"}`, retryable: false},
-		{name: "bio policy", errorJSON: `{"code":"bio_policy"}`, retryable: false},
-		{name: "overloaded", errorJSON: `{"code":"server_is_overloaded"}`, retryable: false},
-		{name: "slow down", errorJSON: `{"code":"slow_down"}`, retryable: false},
-		{name: "invalid signature", errorJSON: `{"code":"invalid_encrypted_content"}`, retryable: false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			event := []byte(`{"type":"response.failed","response":{"error":` + tc.errorJSON + `}}`)
-			if got := codexResponseFailedEventIsRetryable(event); got != tc.retryable {
-				t.Fatalf("codexResponseFailedEventIsRetryable() = %t, want %t; event=%s", got, tc.retryable, event)
-			}
-		})
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls)
 	}
 }
 

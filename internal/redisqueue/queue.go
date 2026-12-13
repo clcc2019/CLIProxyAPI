@@ -4,6 +4,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -27,6 +29,7 @@ type queue struct {
 	head             int
 	subscribers      map[uint64]chan []byte
 	nextSubscriberID uint64
+	slowDisconnects  uint64
 }
 
 var (
@@ -152,17 +155,23 @@ func (q *queue) publishToSubscribers(payload []byte) bool {
 		return false
 	}
 
+	delivered := false
 	for id, subscriber := range q.subscribers {
 		cloned := append([]byte(nil), payload...)
 		select {
 		case subscriber <- cloned:
+			delivered = true
 		default:
 			delete(q.subscribers, id)
 			close(subscriber)
+			q.slowDisconnects++
+			if q.slowDisconnects&(q.slowDisconnects-1) == 0 {
+				log.Warnf("redisqueue: slow subscriber disconnected (disconnects_total=%d)", q.slowDisconnects)
+			}
 		}
 	}
 
-	return true
+	return delivered
 }
 
 func (q *queue) subscribe(buffer int, initialPayload []byte) (<-chan []byte, func()) {

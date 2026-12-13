@@ -277,7 +277,7 @@ func TestResponsesSSEDataPayloadHandlesSingleAndMultipleDataLines(t *testing.T) 
 	}
 
 	multiple, ok := responsesSSEDataPayload([]byte("data: {\"type\":\"response.completed\",\ndata: \"response\":{\"output\":[]}}\n\n"))
-	if !ok || string(multiple) != `{"type":"response.completed","response":{"output":[]}}` {
+	if !ok || string(multiple) != "{\"type\":\"response.completed\",\n\"response\":{\"output\":[]}}" {
 		t.Fatalf("multiple payload = %q, %t", multiple, ok)
 	}
 
@@ -345,8 +345,8 @@ func TestForwardResponsesStreamReassemblesSplitSSEEventChunks(t *testing.T) {
 
 	data := make(chan []byte, 3)
 	errs := make(chan *interfaces.ErrorMessage)
-	data <- []byte("event: response.created")
-	data <- []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}")
+	data <- []byte("event: response.completed")
+	data <- []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}")
 	data <- []byte("\n")
 	close(data)
 	close(errs)
@@ -354,7 +354,7 @@ func TestForwardResponsesStreamReassemblesSplitSSEEventChunks(t *testing.T) {
 	h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
 
 	got := strings.TrimSuffix(recorder.Body.String(), "\n")
-	want := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n"
+	want := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}\n\n"
 	if got != want {
 		t.Fatalf("unexpected split-event framing.\nGot:  %q\nWant: %q", got, want)
 	}
@@ -365,7 +365,7 @@ func TestForwardResponsesStreamPreservesValidFullSSEEventChunks(t *testing.T) {
 
 	data := make(chan []byte, 1)
 	errs := make(chan *interfaces.ErrorMessage)
-	chunk := []byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n")
+	chunk := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}\n\n")
 	data <- chunk
 	close(data)
 	close(errs)
@@ -383,7 +383,7 @@ func TestForwardResponsesStreamBuffersSplitDataPayloadChunks(t *testing.T) {
 
 	data := make(chan []byte, 2)
 	errs := make(chan *interfaces.ErrorMessage)
-	data <- []byte("data: {\"type\":\"response.created\"")
+	data <- []byte("data: {\"type\":\"response.completed\"")
 	data <- []byte(",\"response\":{\"id\":\"resp-1\"}}")
 	close(data)
 	close(errs)
@@ -391,7 +391,7 @@ func TestForwardResponsesStreamBuffersSplitDataPayloadChunks(t *testing.T) {
 	h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
 
 	got := recorder.Body.String()
-	want := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n\n"
+	want := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\"}}\n\n\n"
 	if got != want {
 		t.Fatalf("unexpected split-data framing.\nGot:  %q\nWant: %q", got, want)
 	}
@@ -415,9 +415,13 @@ func TestForwardResponsesStreamDropsIncompleteTrailingDataChunkOnFlush(t *testin
 	close(data)
 	close(errs)
 
-	h.forwardResponsesStream(c, flusher, func(error) {}, data, errs, nil)
+	var closeErr error
+	h.forwardResponsesStream(c, flusher, func(err error) { closeErr = err }, data, errs, nil)
+	if closeErr == nil {
+		t.Fatal("truncated stream must fail")
+	}
 
-	if got := recorder.Body.String(); got != "\n" {
+	if got := recorder.Body.String(); got != "" {
 		t.Fatalf("expected incomplete trailing data to be dropped on flush.\nGot: %q", got)
 	}
 }

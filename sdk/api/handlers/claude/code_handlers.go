@@ -224,12 +224,49 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, modelName
 	// This allows proper cleanup and cancellation of ongoing requests
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
+	headersCommitted := false
 	setSSEHeaders := func() {
+		if headersCommitted {
+			return
+		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("Access-Control-Allow-Origin", "*")
+		headersCommitted = true
+	}
+	writeCommittedError := func(errMsg *interfaces.ErrorMessage) {
+		status := http.StatusInternalServerError
+		if errMsg != nil && errMsg.StatusCode > 0 {
+			status = errMsg.StatusCode
+		}
+		c.Status(status)
+		errorBytes, _ := json.Marshal(h.toClaudeError(errMsg))
+		handlers.WriteSSEEventDataFrame(c.Writer, "error", errorBytes)
+		flusher.Flush()
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	defer stopKeepAlive()
+	dataChan, upstreamHeaders, errChan, bootstrapped := h.ExecuteStreamWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		rawJSON,
+		"",
+		keepAliveC,
+		func() bool {
+			setSSEHeaders()
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
 	}
 
 	first, errMsg, err := handlers.AwaitStreamFirstChunk(c.Request.Context(), dataChan, errChan)
@@ -238,6 +275,11 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, modelName
 		return
 	}
 	if errMsg != nil {
+		if headersCommitted {
+			writeCommittedError(errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(handlers.ErrorMessageCause(errMsg))
 		return

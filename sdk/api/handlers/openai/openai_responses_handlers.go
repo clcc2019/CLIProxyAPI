@@ -203,18 +203,49 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, mode
 	if executionSessionID := responsesExplicitExecutionSessionID(c.Request, rawJSON); executionSessionID != "" {
 		cliCtx = handlers.WithExecutionSessionID(cliCtx, executionSessionID)
 	}
-	streamResult, errMsg := h.ExecuteStreamResultWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		cliCancel(handlers.ErrorMessageCause(errMsg))
-		return
-	}
-
+	headersCommitted := false
 	setSSEHeaders := func() {
+		if headersCommitted {
+			return
+		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("Access-Control-Allow-Origin", "*")
+		headersCommitted = true
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	defer stopKeepAlive()
+	streamResult, errMsg, bootstrapped := h.ExecuteStreamResultWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		rawJSON,
+		"",
+		keepAliveC,
+		func() bool {
+			setSSEHeaders()
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
+	}
+	if errMsg != nil {
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
+		h.WriteErrorResponse(c, errMsg)
+		cliCancel(handlers.ErrorMessageCause(errMsg))
+		return
 	}
 	framer := &responsesSSEFramer{noticeFilter: newResponsesNoticeFilter(), trustedData: true}
 
@@ -224,6 +255,11 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, mode
 		return
 	}
 	if errMsg != nil {
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(handlers.ErrorMessageCause(errMsg))
 		return
@@ -231,6 +267,11 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, mode
 	if err := handlers.ValidateSSEDataJSON(first.Chunk); err != nil {
 		handlers.FinalizeStreamResult(streamResult, false)
 		errMsg = &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(err)
+			return
+		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(err)
 		return
@@ -261,6 +302,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStreamResult(c *gin.Context,
 		WriteTerminalError: func(errMsg *interfaces.ErrorMessage) {
 			writeResponsesStreamTerminalError(c, framer, errMsg)
 		},
+		CloseError: func() *interfaces.ErrorMessage { return framer.CloseError(c.Writer) },
 		WriteDone: func() {
 			_ = framer.Flush(c.Writer)
 			_, _ = c.Writer.Write([]byte("\n"))
@@ -279,6 +321,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		WriteTerminalError: func(errMsg *interfaces.ErrorMessage) {
 			writeResponsesStreamTerminalError(c, framer, errMsg)
 		},
+		CloseError: func() *interfaces.ErrorMessage { return framer.CloseError(c.Writer) },
 		WriteDone: func() {
 			_ = framer.Flush(c.Writer)
 			_, _ = c.Writer.Write([]byte("\n"))

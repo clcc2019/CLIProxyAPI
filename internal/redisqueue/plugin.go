@@ -82,13 +82,43 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	upstreamServiceTier := strings.TrimSpace(record.UpstreamServiceTier)
 
 	tokens := tokenStats{
-		InputTokens:         record.Detail.InputTokens,
-		OutputTokens:        record.Detail.OutputTokens,
-		ReasoningTokens:     record.Detail.ReasoningTokens,
-		CachedTokens:        record.Detail.CachedTokens,
-		CacheReadTokens:     record.Detail.CacheReadTokens,
-		CacheCreationTokens: record.Detail.CacheCreationTokens,
-		TotalTokens:         record.Detail.TotalTokens,
+		InputTokens:              record.Detail.InputTokens,
+		OutputTokens:             record.Detail.OutputTokens,
+		ReasoningTokens:          record.Detail.ReasoningTokens,
+		CachedTokens:             record.Detail.CachedTokens,
+		CacheReadTokens:          record.Detail.CacheReadTokens,
+		CacheCreationTokens:      record.Detail.CacheCreationTokens,
+		TotalTokens:              record.Detail.TotalTokens,
+		CacheCreation5mTokens:    record.Detail.CacheCreation5mTokens,
+		CacheCreation30mTokens:   record.Detail.CacheCreation30mTokens,
+		CacheCreation1hTokens:    record.Detail.CacheCreation1hTokens,
+		CacheCreation12hTokens:   record.Detail.CacheCreation12hTokens,
+		TextInputTokens:          record.Detail.TextInputTokens,
+		ImageInputTokens:         record.Detail.ImageInputTokens,
+		AudioInputTokens:         record.Detail.AudioInputTokens,
+		VideoInputTokens:         record.Detail.VideoInputTokens,
+		FileInputTokens:          record.Detail.FileInputTokens,
+		CachedTextTokens:         record.Detail.CachedTextTokens,
+		CachedImageTokens:        record.Detail.CachedImageTokens,
+		CachedAudioTokens:        record.Detail.CachedAudioTokens,
+		TextOutputTokens:         record.Detail.TextOutputTokens,
+		ImageOutputTokens:        record.Detail.ImageOutputTokens,
+		AudioOutputTokens:        record.Detail.AudioOutputTokens,
+		AcceptedPredictionTokens: record.Detail.AcceptedPredictionTokens,
+		RejectedPredictionTokens: record.Detail.RejectedPredictionTokens,
+		CacheDetails:             record.Detail.CacheDetails,
+		WebSearchRequests:        record.Detail.WebSearchRequests,
+		ImageCount:               record.Detail.ImageCount,
+		RequestedImageDetails:    record.Detail.RequestedImageDetails,
+		ImageDetails:             record.Detail.ImageDetails,
+		MediaCounts:              record.Detail.MediaCounts,
+		ToolUsageDetails:         record.Detail.ToolUsageDetails,
+		Iterations:               record.Detail.Iterations,
+		CostDetails:              record.Detail.CostDetails,
+		Speed:                    record.Detail.Speed,
+		InferenceGeo:             record.Detail.InferenceGeo,
+		ResponseServiceTier:      record.Detail.ResponseServiceTier,
+		UpstreamServiceTier:      record.Detail.UpstreamServiceTier,
 	}
 	tokens = normalizeQueuedTokenStats(provider, tokens)
 
@@ -243,13 +273,43 @@ func queuedModelMappingChain(record coreusage.Record) string {
 }
 
 type tokenStats struct {
-	InputTokens         int64 `json:"input_tokens"`
-	OutputTokens        int64 `json:"output_tokens"`
-	ReasoningTokens     int64 `json:"reasoning_tokens"`
-	CachedTokens        int64 `json:"cached_tokens"`
-	CacheReadTokens     int64 `json:"cache_read_tokens"`
-	CacheCreationTokens int64 `json:"cache_creation_tokens"`
-	TotalTokens         int64 `json:"total_tokens"`
+	InputTokens              int64                       `json:"input_tokens"`
+	OutputTokens             int64                       `json:"output_tokens"`
+	ReasoningTokens          int64                       `json:"reasoning_tokens"`
+	CachedTokens             int64                       `json:"cached_tokens"`
+	CacheReadTokens          int64                       `json:"cache_read_tokens"`
+	CacheCreationTokens      int64                       `json:"cache_creation_tokens"`
+	TotalTokens              int64                       `json:"total_tokens"`
+	CacheCreation5mTokens    *int64                      `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation30mTokens   *int64                      `json:"cache_creation_30m_tokens,omitempty"`
+	CacheCreation1hTokens    *int64                      `json:"cache_creation_1h_tokens,omitempty"`
+	CacheCreation12hTokens   *int64                      `json:"cache_creation_12h_tokens,omitempty"`
+	TextInputTokens          *int64                      `json:"text_input_tokens,omitempty"`
+	ImageInputTokens         *int64                      `json:"image_input_tokens,omitempty"`
+	AudioInputTokens         *int64                      `json:"audio_input_tokens,omitempty"`
+	VideoInputTokens         *int64                      `json:"video_input_tokens,omitempty"`
+	FileInputTokens          *int64                      `json:"file_input_tokens,omitempty"`
+	CachedTextTokens         *int64                      `json:"cached_text_tokens,omitempty"`
+	CachedImageTokens        *int64                      `json:"cached_image_tokens,omitempty"`
+	CachedAudioTokens        *int64                      `json:"cached_audio_tokens,omitempty"`
+	TextOutputTokens         *int64                      `json:"text_output_tokens,omitempty"`
+	ImageOutputTokens        *int64                      `json:"image_output_tokens,omitempty"`
+	AudioOutputTokens        *int64                      `json:"audio_output_tokens,omitempty"`
+	AcceptedPredictionTokens *int64                      `json:"accepted_prediction_tokens,omitempty"`
+	RejectedPredictionTokens *int64                      `json:"rejected_prediction_tokens,omitempty"`
+	CacheDetails             *coreusage.CacheDetails     `json:"cache_details,omitempty"`
+	WebSearchRequests        *int64                      `json:"web_search_requests,omitempty"`
+	ImageCount               *int64                      `json:"image_count,omitempty"`
+	RequestedImageDetails    *coreusage.ImageDetails     `json:"requested_image_details,omitempty"`
+	ImageDetails             *coreusage.ImageDetails     `json:"image_details,omitempty"`
+	MediaCounts              *coreusage.MediaCounts      `json:"media_counts,omitempty"`
+	ToolUsageDetails         *coreusage.ToolUsageDetails `json:"tool_usage_details,omitempty"`
+	Iterations               *[]coreusage.IterationUsage `json:"iterations,omitempty"`
+	CostDetails              *coreusage.CostDetails      `json:"cost_details,omitempty"`
+	Speed                    string                      `json:"speed,omitempty"`
+	InferenceGeo             string                      `json:"inference_geo,omitempty"`
+	ResponseServiceTier      string                      `json:"response_service_tier,omitempty"`
+	UpstreamServiceTier      string                      `json:"upstream_service_tier,omitempty"`
 }
 
 func normalizeQueuedTokenStats(provider string, tokens tokenStats) tokenStats {
@@ -278,12 +338,14 @@ func queuedProviderReportsReasoningAsOutputDetail(provider string) bool {
 }
 
 type failDetail struct {
+	Code       string `json:"code,omitempty"`
 	StatusCode int    `json:"status_code"`
 	Body       string `json:"body"`
 }
 
 func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
 	fail := failDetail{
+		Code:       record.Fail.Code,
 		StatusCode: record.Fail.StatusCode,
 		Body:       strings.TrimSpace(record.Fail.Body),
 	}

@@ -44,6 +44,9 @@ func shouldReturnLastErrorOnPickFailure(homeMode bool, lastErr error, errPick er
 	if lastErr == nil {
 		return false
 	}
+	if isSessionAffinityBoundError(errPick) {
+		return false
+	}
 	if isCredentialFailoverFailure(lastErr) {
 		return false
 	}

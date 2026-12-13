@@ -5,8 +5,8 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// ClaudeToolResultImage represents a base64-encoded image extracted from a Claude
-// tool_result content block.
+// ClaudeToolResultImage represents a base64-encoded image or document extracted
+// from a Claude tool_result content block.
 type ClaudeToolResultImage struct {
 	MimeType string
 	Data     string
@@ -20,7 +20,7 @@ type ClaudeToolResult struct {
 }
 
 // ConvertClaudeToolResultContent normalizes Claude tool_result content for a
-// Gemini-style functionResponse while extracting inline images.
+// Gemini-style functionResponse while extracting inline media.
 func ConvertClaudeToolResultContent(content gjson.Result) ClaudeToolResult {
 	switch {
 	case content.Type == gjson.String:
@@ -31,7 +31,7 @@ func ConvertClaudeToolResultContent(content gjson.Result) ClaudeToolResult {
 		lastNonImageRaw := ""
 		filtered := []byte(`[]`)
 		content.ForEach(func(_, block gjson.Result) bool {
-			if isClaudeBase64Image(block) {
+			if isClaudeBase64Media(block) {
 				if image, ok := claudeImageFromBlock(block); ok {
 					images = append(images, image)
 				}
@@ -51,7 +51,7 @@ func ConvertClaudeToolResultContent(content gjson.Result) ClaudeToolResult {
 			return ClaudeToolResult{Images: images}
 		}
 	case content.IsObject():
-		if isClaudeBase64Image(content) {
+		if isClaudeBase64Media(content) {
 			if image, ok := claudeImageFromBlock(content); ok {
 				return ClaudeToolResult{Images: []ClaudeToolResultImage{image}}
 			}
@@ -65,8 +65,9 @@ func ConvertClaudeToolResultContent(content gjson.Result) ClaudeToolResult {
 	}
 }
 
-func isClaudeBase64Image(block gjson.Result) bool {
-	return block.Get("type").String() == "image" && block.Get("source.type").String() == "base64"
+func isClaudeBase64Media(block gjson.Result) bool {
+	blockType := block.Get("type").String()
+	return (blockType == "image" || blockType == "document") && block.Get("source.type").String() == "base64"
 }
 
 func claudeImageFromBlock(block gjson.Result) (ClaudeToolResultImage, bool) {
@@ -74,8 +75,12 @@ func claudeImageFromBlock(block gjson.Result) (ClaudeToolResultImage, bool) {
 	if data == "" {
 		return ClaudeToolResultImage{}, false
 	}
+	mimeType := block.Get("source.media_type").String()
+	if block.Get("type").String() == "document" && mimeType == "" {
+		return ClaudeToolResultImage{}, false
+	}
 	return ClaudeToolResultImage{
-		MimeType: block.Get("source.media_type").String(),
+		MimeType: mimeType,
 		Data:     data,
 	}, true
 }

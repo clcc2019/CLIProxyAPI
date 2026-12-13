@@ -51,6 +51,29 @@ func preserveRuntimeState(existing, auth *Auth) {
 	auth.Success = existing.Success
 	auth.Failed = existing.Failed
 	auth.recentRequests = cloneRecentRequestRing(existing.recentRequests)
+	now := time.Now()
+	auth.cooldownRecordedSeq = max(auth.cooldownRecordedSeq, existing.cooldownRecordedSeq)
+	if !auth.IsDisabled() {
+		clonedModels := false
+		for model, previous := range existing.ModelStates {
+			if previous == nil || (previous.UpdatedAt.IsZero() && !previous.NextRetryAfter.After(now)) {
+				continue
+			}
+			current := auth.ModelStates[model]
+			if current == nil || !current.UpdatedAt.After(previous.UpdatedAt) {
+				if !clonedModels {
+					auth.ModelStates = cloneModelStates(auth.ModelStates)
+					if auth.ModelStates == nil {
+						auth.ModelStates = make(map[string]*ModelState)
+					}
+					clonedModels = true
+				}
+				copyState := *previous
+				copyState.LastError = cloneError(previous.LastError)
+				auth.ModelStates[model] = &copyState
+			}
+		}
+	}
 	// Auth file watcher updates and OAuth refreshes carry a new credential
 	// snapshot that normally has no upstream quota data. Keep the latest
 	// rate-limit observations from the manager so a file update cannot erase
@@ -58,10 +81,9 @@ func preserveRuntimeState(existing, auth *Auth) {
 	auth.RateLimits = preserveRateLimitSnapshots(existing.RateLimits, auth.RateLimits)
 	// Request-time auth preparation works from an execution snapshot and calls
 	// Update when it has filled in metadata. That snapshot can predate a quota
-	// cooldown written by a concurrent usage probe. Preserve an active auth-wide
-	// quota block so the metadata update cannot revive the credential before its
-	// known reset time.
-	if !auth.IsDisabled() && authScopedQuotaCooldownActive(existing, time.Now()) {
+	// cooldown written by a concurrent result or usage probe. Preserve an active
+	// block so the metadata update cannot revive the credential before its reset.
+	if !auth.IsDisabled() && existing.Unavailable && existing.NextRetryAfter.After(now) {
 		auth.Status = existing.Status
 		auth.StatusMessage = existing.StatusMessage
 		auth.Unavailable = existing.Unavailable
@@ -115,6 +137,8 @@ var refreshPreservedMetadataKeys = []string{
 	"excluded_models",
 	"excluded-models",
 	"excludedModels",
+	"model_aliases",
+	"model-aliases",
 	"disable_cooling",
 	"disable-cooling",
 	"disableCooling",
@@ -143,6 +167,7 @@ var refreshPreservedAttributeKeys = []string{
 	"proxy_url",
 	"excluded_models",
 	"excluded_models_hash",
+	"model_aliases",
 	"websockets",
 	"service_tier_passthrough",
 	"user_agent",
@@ -288,19 +313,11 @@ func (m *Manager) runPersistLoop(ctx context.Context, wake <-chan struct{}) {
 		timerC <-chan time.Time
 	)
 
-	resetTimer := func() {
+	startTimer := func(delay time.Duration) {
 		if timer == nil {
-			timer = time.NewTimer(persistDebounceWindow)
+			timer = time.NewTimer(delay)
 			timerC = timer.C
-			return
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(persistDebounceWindow)
 	}
 
 	stopTimer := func() {
@@ -324,23 +341,27 @@ func (m *Manager) runPersistLoop(ctx context.Context, wake <-chan struct{}) {
 			m.flushPersistQueue()
 			return
 		case <-wake:
-			resetTimer()
+			// Coalesce updates without postponing the first dirty state forever.
+			startTimer(persistDebounceWindow)
 		case <-timerC:
 			stopTimer()
-			m.flushPersistQueue()
+			if m.flushPersistQueue() {
+				startTimer(5 * persistDebounceWindow)
+			}
 		}
 	}
 }
 
-func (m *Manager) flushPersistQueue() {
+// flushPersistQueue returns whether failed writes remain queued for retry.
+func (m *Manager) flushPersistQueue() bool {
 	if m == nil {
-		return
+		return false
 	}
 
 	m.persistMu.Lock()
 	if len(m.persistIDs) == 0 {
 		m.persistMu.Unlock()
-		return
+		return false
 	}
 	ids := make([]string, 0, len(m.persistIDs))
 	for id := range m.persistIDs {
@@ -349,10 +370,28 @@ func (m *Manager) flushPersistQueue() {
 	clear(m.persistIDs)
 	m.persistMu.Unlock()
 
+	failed := false
+	requeue := func(id string) {
+		m.persistMu.Lock()
+		if m.persistIDs == nil {
+			m.persistIDs = make(map[string]struct{})
+		}
+		m.persistIDs[id] = struct{}{}
+		wake := m.persistWake
+		m.persistMu.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+		failed = true
+	}
 	for _, id := range ids {
-		releaseMutation, errMutation := m.lockAuthMutationContext(context.Background(), id)
+		persistCtx, cancelPersist := context.WithTimeout(context.Background(), 10*time.Second)
+		releaseMutation, errMutation := m.lockAuthMutationContext(persistCtx, id)
 		if errMutation != nil {
 			logEntryWithRequestID(context.Background()).WithField("auth_id", id).Warnf("deferred auth mutation lock failed: %v", errMutation)
+			requeue(id)
+			cancelPersist()
 			continue
 		}
 
@@ -363,20 +402,25 @@ func (m *Manager) flushPersistQueue() {
 		}
 		m.mu.RUnlock()
 		if snapshot == nil {
+			cancelPersist()
 			releaseMutation()
 			continue
 		}
 
-		if err := m.persistMutation(context.Background(), snapshot); err != nil {
+		if err := m.persistMutation(persistCtx, snapshot); err != nil {
 			logEntryWithRequestID(context.Background()).
 				WithField("auth_id", snapshot.ID).
 				Warnf("deferred auth persist failed: %v", err)
+			requeue(id)
 		}
-		if err := m.persistRuntimeState(context.Background(), snapshot); err != nil {
+		if err := m.persistRuntimeState(persistCtx, snapshot); err != nil {
 			logEntryWithRequestID(context.Background()).
 				WithField("auth_id", snapshot.ID).
 				Warnf("deferred auth runtime state persist failed: %v", err)
+			requeue(id)
 		}
+		cancelPersist()
 		releaseMutation()
 	}
+	return failed
 }

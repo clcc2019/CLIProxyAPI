@@ -77,7 +77,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		if m.runtimeStates != nil {
 			delete(m.runtimeStates, auth.ID)
 		}
-	} else {
+	} else if existing == nil {
+		// Persisted state is only an initialization source. In-memory recovery
+		// must not be replaced by an older disk or Redis cooldown.
 		auth.ApplyRuntimeStateFromMetadata()
 		m.applyPersistedRuntimeStateLocked(auth)
 	}
@@ -421,6 +423,7 @@ func clearAuthRuntimeState(auth *Auth) {
 	auth.LastError = nil
 	auth.NextRetryAfter = time.Time{}
 	auth.ModelStates = nil
+	auth.cooldownRecordedSeq = 0
 	if auth.Status != StatusDisabled {
 		auth.Status = StatusActive
 		auth.StatusMessage = ""

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+	sigcompat "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	"github.com/tidwall/gjson"
@@ -63,6 +65,7 @@ func ConvertClaudeRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 
 	// contents
 	if messagesResult := gjson.GetBytes(rawJSON, "messages"); messagesResult.IsArray() {
+		toolNameByID := make(map[string]string)
 		messagesResult.ForEach(func(_, messageResult gjson.Result) bool {
 			roleResult := messageResult.Get("role")
 			if roleResult.Type != gjson.String {
@@ -91,19 +94,73 @@ func ConvertClaudeRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 						part, _ = sjson.SetBytes(part, "text", text)
 						contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 
+					case "thinking":
+						text := contentResult.Get("thinking").String()
+						rawSignature := strings.TrimSpace(contentResult.Get("signature").String())
+						if text == "" && rawSignature == "" {
+							return true
+						}
+						part := []byte(`{"text":"","thought":true}`)
+						if text != "" {
+							part, _ = sjson.SetBytes(part, "text", text)
+						}
+						if rawSignature != "" {
+							signature := sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiModelPart)
+							part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
+						}
+						contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+
+					case "document":
+						emitText := func(text string) {
+							part := []byte(`{"text":""}`)
+							part, _ = sjson.SetBytes(part, "text", text)
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+						if text, ok := translatorcommon.ClaudeDocumentTextBlock(contentResult); ok {
+							emitText(text)
+							return true
+						}
+						if translatorcommon.ExpandClaudeContentDocument(
+							contentResult,
+							emitText,
+							func(image gjson.Result) ([]byte, bool) {
+								part := geminiClaudeInlineMediaPart(image)
+								return part, part != nil
+							},
+							func(part []byte) { contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part) },
+							nil,
+						) {
+							return true
+						}
+						if part := geminiClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+
+					case "container_upload":
+						if part := geminiClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+
 					case "tool_use":
 						functionName := contentResult.Get("name").String()
 						if toolUseID := contentResult.Get("id").String(); toolUseID != "" {
+							toolNameByID[toolUseID] = functionName
 							if derived := toolNameFromClaudeToolUseID(toolUseID); derived != "" {
 								functionName = derived
 							}
 						}
 						functionName = util.SanitizeFunctionName(functionName)
 						functionArgs := contentResult.Get("input").String()
+						if functionArgs == "" {
+							functionArgs = `{}`
+						}
 						argsResult := gjson.Parse(functionArgs)
 						if argsResult.IsObject() && gjson.Valid(functionArgs) {
 							part := []byte(`{"thoughtSignature":"","functionCall":{"name":"","args":{}}}`)
 							part, _ = sjson.SetBytes(part, "thoughtSignature", geminiClaudeThoughtSignature)
+							if toolUseID := contentResult.Get("id").String(); toolUseID != "" {
+								part, _ = sjson.SetBytes(part, "functionCall.id", toolUseID)
+							}
 							part, _ = sjson.SetBytes(part, "functionCall.name", functionName)
 							part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(functionArgs))
 							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
@@ -114,41 +171,39 @@ func ConvertClaudeRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 						if toolCallID == "" {
 							return true
 						}
-						funcName := toolNameFromClaudeToolUseID(toolCallID)
+						funcName := toolNameByID[toolCallID]
+						if funcName == "" {
+							funcName = toolNameFromClaudeToolUseID(toolCallID)
+						}
 						if funcName == "" {
 							funcName = toolCallID
 						}
 						funcName = util.SanitizeFunctionName(funcName)
 						toolResult := util.ConvertClaudeToolResultContent(contentResult.Get("content"))
-						part := []byte(`{"functionResponse":{"name":"","response":{"result":""}}}`)
+						part := []byte(`{"functionResponse":{"name":"","response":{}}}`)
+						part, _ = sjson.SetBytes(part, "functionResponse.id", toolCallID)
 						part, _ = sjson.SetBytes(part, "functionResponse.name", funcName)
+						resultPath := "functionResponse.response.result"
+						if contentResult.Get("is_error").Bool() {
+							resultPath = "functionResponse.response.error"
+						}
 						if toolResult.ResultIsRaw {
-							part, _ = sjson.SetRawBytes(part, "functionResponse.response.result", []byte(toolResult.Result))
+							part, _ = sjson.SetRawBytes(part, resultPath, []byte(toolResult.Result))
 						} else {
-							part, _ = sjson.SetBytes(part, "functionResponse.response.result", toolResult.Result)
+							part, _ = sjson.SetBytes(part, resultPath, toolResult.Result)
+						}
+						for _, img := range toolResult.Images {
+							imagePart := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
+							imagePart, _ = sjson.SetBytes(imagePart, "inlineData.mimeType", img.MimeType)
+							imagePart, _ = sjson.SetBytes(imagePart, "inlineData.data", img.Data)
+							part, _ = sjson.SetRawBytes(part, "functionResponse.parts.-1", imagePart)
 						}
 						contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
-						for _, img := range toolResult.Images {
-							imagePart := []byte(`{"inline_data":{"mime_type":"","data":""}}`)
-							imagePart, _ = sjson.SetBytes(imagePart, "inline_data.mime_type", img.MimeType)
-							imagePart, _ = sjson.SetBytes(imagePart, "inline_data.data", img.Data)
-							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", imagePart)
-						}
 
 					case "image":
-						source := contentResult.Get("source")
-						if source.Get("type").String() != "base64" {
-							return true
+						if part := geminiClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 						}
-						mimeType := source.Get("media_type").String()
-						data := source.Get("data").String()
-						if mimeType == "" || data == "" {
-							return true
-						}
-						part := []byte(`{"inline_data":{"mime_type":"","data":""}}`)
-						part, _ = sjson.SetBytes(part, "inline_data.mime_type", mimeType)
-						part, _ = sjson.SetBytes(part, "inline_data.data", data)
-						contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 					}
 					return true
 				})
@@ -297,11 +352,47 @@ func ConvertClaudeRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 	if v := gjson.GetBytes(rawJSON, "top_k"); v.Exists() && v.Type == gjson.Number {
 		out, _ = sjson.SetBytes(out, "generationConfig.topK", v.Num)
 	}
+	if rawMaxTokens, ok := translatorcommon.ClaudeMaxTokensRaw(gjson.GetBytes(rawJSON, "max_tokens")); ok {
+		out, _ = sjson.SetRawBytes(out, "generationConfig.maxOutputTokens", []byte(rawMaxTokens))
+	}
+	if sequences := translatorcommon.ClaudeStopSequences(gjson.GetBytes(rawJSON, "stop_sequences")); len(sequences) > 0 {
+		out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", sequences)
+	}
+	if schema, ok := translatorcommon.ClaudeOutputJSONSchema(gjson.GetBytes(rawJSON, "output_config.format")); ok {
+		out, _ = sjson.SetBytes(out, "generationConfig.responseMimeType", "application/json")
+		out, _ = sjson.SetRawBytes(out, "generationConfig.responseJsonSchema", []byte(schema.Raw))
+	}
 
 	result := out
 	result = common.AttachDefaultSafetySettings(result, "safetySettings")
 
 	return result
+}
+
+func geminiClaudeInlineMediaPart(block gjson.Result) []byte {
+	blockType := block.Get("type").String()
+	if blockType != "image" && blockType != "document" && blockType != "container_upload" {
+		return nil
+	}
+	source := block.Get("source")
+	if source.Get("type").String() != "base64" {
+		return nil
+	}
+	data := source.Get("data").String()
+	if data == "" {
+		return nil
+	}
+	mimeType := source.Get("media_type").String()
+	if mimeType == "" {
+		mimeType = source.Get("mime_type").String()
+	}
+	if blockType != "image" && mimeType == "" {
+		return nil
+	}
+	part := []byte(`{"inline_data":{"mime_type":"","data":""}}`)
+	part, _ = sjson.SetBytes(part, "inline_data.mime_type", mimeType)
+	part, _ = sjson.SetBytes(part, "inline_data.data", data)
+	return part
 }
 
 func toolNameFromClaudeToolUseID(toolUseID string) string {

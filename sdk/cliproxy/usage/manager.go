@@ -85,8 +85,12 @@ type Record struct {
 	AdditionalModelUsage bool
 }
 
+// FailureStreamTruncatedCode marks an accepted but incomplete generation.
+const FailureStreamTruncatedCode = "stream_truncated"
+
 // Failure holds HTTP failure metadata for an upstream request attempt.
 type Failure struct {
+	Code       string
 	StatusCode int
 	Body       string
 }
@@ -129,6 +133,36 @@ type Detail struct {
 	CacheCreationTokens int64
 	TotalTokens         int64
 	ResponseServiceTier string
+	UpstreamServiceTier string
+
+	CacheCreation5mTokens    *int64
+	CacheCreation30mTokens   *int64
+	CacheCreation1hTokens    *int64
+	CacheCreation12hTokens   *int64
+	TextInputTokens          *int64
+	ImageInputTokens         *int64
+	AudioInputTokens         *int64
+	VideoInputTokens         *int64
+	FileInputTokens          *int64
+	CachedTextTokens         *int64
+	CachedImageTokens        *int64
+	CachedAudioTokens        *int64
+	TextOutputTokens         *int64
+	ImageOutputTokens        *int64
+	AudioOutputTokens        *int64
+	AcceptedPredictionTokens *int64
+	RejectedPredictionTokens *int64
+	CacheDetails             *CacheDetails
+	WebSearchRequests        *int64
+	ImageCount               *int64
+	RequestedImageDetails    *ImageDetails
+	ImageDetails             *ImageDetails
+	MediaCounts              *MediaCounts
+	ToolUsageDetails         *ToolUsageDetails
+	Iterations               *[]IterationUsage
+	CostDetails              *CostDetails
+	Speed                    string
+	InferenceGeo             string
 }
 
 type requestedModelAliasContextKey struct{}
@@ -317,6 +351,7 @@ type Manager struct {
 	queueCount int
 	maxQueue   int
 	processing int
+	dropped    uint64
 	closed     bool
 
 	pluginsMu sync.RWMutex
@@ -481,6 +516,12 @@ func (m *Manager) enqueueLocked(item Item) {
 			clearQueueItem(&m.queue[m.queueHead])
 			m.queueHead = (m.queueHead + 1) % len(m.queue)
 			m.queueCount--
+			m.dropped++
+			// Sample warnings exponentially so overload remains visible without
+			// adding one log write for every discarded record.
+			if m.dropped&(m.dropped-1) == 0 {
+				log.Warnf("usage: queue full, dropped oldest record (dropped_total=%d, capacity=%d)", m.dropped, m.maxQueue)
+			}
 		} else {
 			m.growQueueLocked()
 		}

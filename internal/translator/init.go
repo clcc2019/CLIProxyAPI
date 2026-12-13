@@ -20,6 +20,7 @@ import (
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/claude"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/gemini"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/gemini-cli"
+	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/interactions"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/openai/chat-completions"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/openai/responses"
 
@@ -27,6 +28,8 @@ import (
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini-cli/gemini"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini-cli/openai/chat-completions"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini-cli/openai/responses"
+
+	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/interactionsbridge"
 
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/openai/claude"
 	_ "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/openai/gemini"

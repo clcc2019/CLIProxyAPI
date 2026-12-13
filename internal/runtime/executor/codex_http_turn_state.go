@@ -129,7 +129,6 @@ func (e *CodexExecutor) ResetAuthContinuity(authID string) {
 	if e == nil {
 		return
 	}
-	codexResetClientProfileForAuthID(authID)
 	if e.httpTurnState != nil {
 		e.httpTurnState.deleteAuth(authID)
 	}

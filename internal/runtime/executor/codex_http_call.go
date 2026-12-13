@@ -8,7 +8,6 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
@@ -29,11 +28,7 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	if authorization != "" {
 		req.Header.Set("Authorization", authorization)
 	}
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(req, attrs)
+	codexApplyCustomHeadersFromAuth(req, auth)
 	if codexIsAgentIdentityAuth(auth) && authorization != "" {
 		req.Header.Set("Authorization", authorization)
 	}
@@ -176,7 +171,6 @@ func (e *CodexExecutor) prepareCodexHTTPCallWithBaseModelAndFinalOptions(
 	if requestKind == codexFinalUpstreamResponses {
 		body = normalizeCodexRequestTimezone(body, auth)
 	}
-	responsesAPIClientMetadata := codexResponsesAPIClientMetadataFromBody(body)
 	body = sanitizeOpenAIResponsesReasoningEncryptedContent(ctx, "codex executor", body)
 	body = helps.SanitizeCodexInputItemIDs(body)
 	prepared, err := e.prepareCodexRequestWithKindBodyOptions(ctx, from, executionSessionID, url, requestKind, req, body, codexPrepareRequestBodyOptions{
@@ -190,17 +184,15 @@ func (e *CodexExecutor) prepareCodexHTTPCallWithBaseModelAndFinalOptions(
 	if err != nil {
 		return codexPreparedHTTPCall{}, err
 	}
-	profileHeaders := applyCodexHeadersForRequestKindWithGinHeaders(prepared.httpReq, auth, authorization, stream, e.cfg, requestKind, ginHeaders)
+	applyCodexHeadersForRequestKindWithGinHeaders(prepared.httpReq, auth, authorization, stream, e.cfg, requestKind, ginHeaders)
 	// Header preparation intentionally consumes inbound session aliases. Apply
 	// a forced session again afterwards so caller-owned aliases cannot replace
 	// the forced upstream continuity chain.
 	codexApplyForcedUpstreamSessionHeaders(ctx, prepared.httpReq.Header)
-	codexApplyModelHeaderOverrides(prepared.httpReq.Header, baseModel)
 	codexApplyResponsesLiteHeader(prepared.httpReq.Header, baseModel, auth)
 	codexApplyRoutingHintHeader(prepared.httpReq.Header, auth, prepared.body)
-	codexMergeResponsesAPIClientMetadataIntoTurnMetadataHeader(prepared.httpReq.Header, responsesAPIClientMetadata)
 	if requestKind != codexFinalUpstreamCompact {
-		prepared.body = codexApplyHTTPClientMetadataWithSourceAndPromptCacheKey(prepared.body, prepared.httpReq.Header, profileHeaders, auth, e.cfg, prepared.promptCacheID)
+		prepared.body = codexSetPromptCacheKey(prepared.body, prepared.promptCacheID)
 		prepared.body = codexStripForeignEncryptedContent(prepared.body, auth)
 		codexResetRequestBody(prepared.httpReq, prepared.body)
 		// Stored Responses backends such as Azure rely on store +
@@ -213,11 +205,6 @@ func (e *CodexExecutor) prepareCodexHTTPCallWithBaseModelAndFinalOptions(
 	// not accept caller-provided or locally cached ChatGPT Codex turn-state.
 	if finalOpts.store {
 		prepared.httpReq.Header.Del(codexHeaderTurnState)
-	}
-	if requestKind == codexFinalUpstreamCompact {
-		if installationID := codexResolvedInstallationID(prepared.httpReq.Header, ginHeaders, auth, e.cfg); installationID != "" {
-			codexSetSingleHeaderValue(prepared.httpReq.Header, codexHeaderInstallationID, installationID)
-		}
 	}
 	if requestKind != codexFinalUpstreamCompact {
 		if err := maybeEnableCodexRequestCompressionWithConfigForURL(prepared.httpReq, auth, e.cfg, prepared.body, url); err != nil {

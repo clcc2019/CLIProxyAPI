@@ -4,7 +4,6 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -20,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/geminicli"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
@@ -141,6 +141,7 @@ func (e *GeminiCLIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	basePayload = fixGeminiCLIImageAspectRatio(baseModel, basePayload)
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
+	basePayload = signature.SanitizeNonVertexGeminiRequestThoughtSignatures(basePayload, "request.contents")
 	basePayload = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, "gemini", from.String(), "request", basePayload, originalTranslated, requestedModel, requestPath, opts.Headers)
 	basePayload = cleanGeminiCLIRequestSchemas(basePayload)
 	reporter.SetTranslatedReasoningEffort(basePayload, to.String())
@@ -236,6 +237,9 @@ func (e *GeminiCLIExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 			reporter.Publish(ctx, helps.ParseGeminiCLIUsage(data))
 			var param any
 			out := sdktranslator.TranslateNonStream(respCtx, to, responseFormat, attemptModel, opts.OriginalRequest, payload, data, &param)
+			if translatedToolInputError(param) != nil {
+				return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: "invalid tool arguments"}
+			}
 			resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 			return resp, nil
 		}
@@ -301,6 +305,7 @@ func (e *GeminiCLIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	basePayload = fixGeminiCLIImageAspectRatio(baseModel, basePayload)
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
+	basePayload = signature.SanitizeNonVertexGeminiRequestThoughtSignatures(basePayload, "request.contents")
 	basePayload = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, "gemini", from.String(), "request", basePayload, originalTranslated, requestedModel, requestPath, opts.Headers)
 	basePayload = cleanGeminiCLIRequestSchemas(basePayload)
 	reporter.SetTranslatedReasoningEffort(basePayload, to.String())
@@ -407,26 +412,32 @@ func (e *GeminiCLIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 				}
 			}()
 			if opts.Alt == "" {
-				scanner := bufio.NewScanner(resp.Body)
-				scanner.Buffer(nil, streamScannerBuffer)
 				var param any
-				for scanner.Scan() {
-					line := scanner.Bytes()
+				streamState, streamErr := readGeminiStream(ctx, resp.Body, func(line []byte) error {
 					helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-					if detail, ok := helps.ParseGeminiCLIStreamUsage(line); ok {
-						reporter.Publish(ctx, detail)
-					}
+
 					if bytes.HasPrefix(line, dataTag) {
 						segments := sdktranslator.TranslateStream(respCtx, to, responseFormat, attemptModel, opts.OriginalRequest, reqBody, bytes.Clone(line), &param)
 						for i := range segments {
 							select {
 							case out <- cliproxyexecutor.StreamChunk{Payload: segments[i]}:
 							case <-ctx.Done():
-								return
+								return ctx.Err()
 							}
 						}
 					}
+					return nil
+				}, reqBody)
+				if streamErr != nil {
+					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					reporter.PublishFailureWithUsageAndError(ctx, streamState.Detail, streamErr)
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
+					case <-ctx.Done():
+					}
+					return
 				}
+				reporter.Publish(ctx, streamState.Detail)
 
 				segments := sdktranslator.TranslateStream(respCtx, to, responseFormat, attemptModel, opts.OriginalRequest, reqBody, []byte("[DONE]"), &param)
 				for i := range segments {
@@ -436,16 +447,7 @@ func (e *GeminiCLIExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 						return
 					}
 				}
-				if errScan := scanner.Err(); errScan != nil {
-					helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-					reporter.PublishFailure(ctx, errScan)
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
-					case <-ctx.Done():
-					}
-					return
-				}
-				reporter.EnsurePublished(ctx)
+
 				return
 			}
 
@@ -970,14 +972,39 @@ func fixGeminiCLIImageAspectRatio(modelName string, rawJSON []byte) []byte {
 	return rawJSON
 }
 
-func newGeminiStatusErr(statusCode int, body []byte) statusErr {
+func newGeminiStatusErr(statusCode int, body []byte, headers ...http.Header) statusErr {
 	err := statusErr{code: statusCode, msg: string(body)}
 	if statusCode == http.StatusTooManyRequests {
+		if len(headers) > 0 && headers[0] != nil {
+			if retryAfter := parseHTTPRetryAfter(headers[0].Get("Retry-After"), time.Now()); retryAfter != nil {
+				err.retryAfter = retryAfter
+				return err
+			}
+		}
 		if retryAfter, parseErr := parseRetryDelay(body); parseErr == nil && retryAfter != nil {
 			err.retryAfter = retryAfter
 		}
 	}
 	return err
+}
+
+func parseHTTPRetryAfter(value string, now time.Time) *time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		duration := time.Duration(seconds) * time.Second
+		return &duration
+	}
+	if retryAt, err := http.ParseTime(value); err == nil {
+		duration := retryAt.Sub(now)
+		if duration < 0 {
+			duration = 0
+		}
+		return &duration
+	}
+	return nil
 }
 
 // parseRetryDelay extracts the retry delay from a Google API 429 error response.

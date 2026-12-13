@@ -253,10 +253,11 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string, disabl
 	}
 	requestedModel := rewriteModelForAuth(routeModel, auth)
 	if !disableAlias {
-		if resolved, ok := m.resolveGlobalModelAlias(requestedModel); ok {
+		resolved := m.applyOAuthModelAlias(auth, requestedModel)
+		if !strings.EqualFold(strings.TrimSpace(resolved), strings.TrimSpace(requestedModel)) {
 			return []string{resolved}
 		}
-		requestedModel = m.applyOAuthModelAlias(auth, requestedModel)
+		requestedModel = resolved
 	}
 	if !disableAlias {
 		if pool := m.resolveOpenAICompatUpstreamModelPool(auth, requestedModel); len(pool) > 0 {
@@ -270,6 +271,9 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string, disabl
 	resolved := requestedModel
 	if !disableAlias {
 		resolved = m.applyAPIKeyModelAlias(auth, requestedModel)
+		if strings.EqualFold(strings.TrimSpace(resolved), strings.TrimSpace(requestedModel)) {
+			resolved = m.applySharedAuthModelAlias(auth, requestedModel)
+		}
 	}
 	if strings.TrimSpace(resolved) == "" {
 		resolved = requestedModel
@@ -285,12 +289,12 @@ func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string, disableMo
 	}
 	resolvedModel := requestedModel
 	if !disableAlias {
-		if resolved, ok := m.resolveGlobalModelAlias(requestedModel); ok {
-			return resolved
-		}
 		resolvedModel = m.applyOAuthModelAlias(auth, requestedModel)
 		if strings.EqualFold(strings.TrimSpace(resolvedModel), strings.TrimSpace(requestedModel)) {
 			resolvedModel = m.applyAPIKeyModelAlias(auth, requestedModel)
+			if strings.EqualFold(strings.TrimSpace(resolvedModel), strings.TrimSpace(requestedModel)) {
+				resolvedModel = m.applySharedAuthModelAlias(auth, requestedModel)
+			}
 		}
 	}
 	if strings.TrimSpace(resolvedModel) == "" {

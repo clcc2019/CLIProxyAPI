@@ -13,41 +13,45 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/watcher/synthesizer"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 )
 
 type patchAuthFileFieldsRequest struct {
-	Name                         string              `json:"name"`
-	Prefix                       *string             `json:"prefix"`
-	OpenAIRequestTimezone        *string             `json:"openai_request_timezone"`
-	ProxyURL                     *string             `json:"proxy_url"`
-	ProxyURLLegacy               *string             `json:"proxy-url"`
-	ProxyURLCamel                *string             `json:"proxyUrl"`
-	BaseURL                      *string             `json:"base_url"`
-	BaseURLLegacy                *string             `json:"base-url"`
-	BaseURLCamel                 *string             `json:"baseUrl"`
-	Headers                      map[string]string   `json:"headers"`
-	Priority                     json.RawMessage     `json:"priority"`
-	Note                         *string             `json:"note"`
-	UserAgent                    *string             `json:"user_agent"`
-	UserAgentCamel               *string             `json:"userAgent"`
-	InstallationID               *string             `json:"installation_id"`
-	InstallationIDLegacy         *string             `json:"installation-id"`
-	InstallationIDCamel          *string             `json:"installationId"`
-	ClientProfile                *clientProfilePatch `json:"client_profile"`
-	ClientFeatures               *clientProfilePatch `json:"client_features"`
-	ExcludedModels               *[]string           `json:"excluded_models"`
-	ExcludedModelsLegacy         *[]string           `json:"excluded-models"`
-	ExcludedModelsCamel          *[]string           `json:"excludedModels"`
-	DisableCooling               json.RawMessage     `json:"disable_cooling"`
-	DisableCoolingLegacy         json.RawMessage     `json:"disable-cooling"`
-	DisableCoolingCamel          json.RawMessage     `json:"disableCooling"`
-	Websockets                   *bool               `json:"websockets"`
-	ServiceTierPassthrough       *bool               `json:"service_tier_passthrough"`
-	ServiceTierPassthroughLegacy *bool               `json:"service-tier-passthrough"`
-	ServiceTierPassthroughCamel  *bool               `json:"serviceTierPassthrough"`
-	Fast                         *bool               `json:"fast"`
+	Name                         string                            `json:"name"`
+	Prefix                       *string                           `json:"prefix"`
+	OpenAIRequestTimezone        *string                           `json:"openai_request_timezone"`
+	ProxyURL                     *string                           `json:"proxy_url"`
+	ProxyURLLegacy               *string                           `json:"proxy-url"`
+	ProxyURLCamel                *string                           `json:"proxyUrl"`
+	BaseURL                      *string                           `json:"base_url"`
+	BaseURLLegacy                *string                           `json:"base-url"`
+	BaseURLCamel                 *string                           `json:"baseUrl"`
+	Headers                      map[string]string                 `json:"headers"`
+	Priority                     json.RawMessage                   `json:"priority"`
+	Note                         *string                           `json:"note"`
+	UserAgent                    *string                           `json:"user_agent"`
+	UserAgentCamel               *string                           `json:"userAgent"`
+	InstallationID               *string                           `json:"installation_id"`
+	InstallationIDLegacy         *string                           `json:"installation-id"`
+	InstallationIDCamel          *string                           `json:"installationId"`
+	ClientProfile                *clientProfilePatch               `json:"client_profile"`
+	ClientFeatures               *clientProfilePatch               `json:"client_features"`
+	ExcludedModels               *[]string                         `json:"excluded_models"`
+	ExcludedModelsLegacy         *[]string                         `json:"excluded-models"`
+	ExcludedModelsCamel          *[]string                         `json:"excludedModels"`
+	ModelAliases                 *[]internalconfig.OAuthModelAlias `json:"model_aliases"`
+	ModelAliasesLegacy           *[]internalconfig.OAuthModelAlias `json:"model-aliases"`
+	ModelAliasesCamel            *[]internalconfig.OAuthModelAlias `json:"modelAliases"`
+	DisableCooling               json.RawMessage                   `json:"disable_cooling"`
+	DisableCoolingLegacy         json.RawMessage                   `json:"disable-cooling"`
+	DisableCoolingCamel          json.RawMessage                   `json:"disableCooling"`
+	Websockets                   *bool                             `json:"websockets"`
+	ServiceTierPassthrough       *bool                             `json:"service_tier_passthrough"`
+	ServiceTierPassthroughLegacy *bool                             `json:"service-tier-passthrough"`
+	ServiceTierPassthroughCamel  *bool                             `json:"serviceTierPassthrough"`
+	Fast                         *bool                             `json:"fast"`
 }
 
 type clientProfilePatch struct {
@@ -142,6 +146,16 @@ func (req patchAuthFileFieldsRequest) resolvedExcludedModels() *[]string {
 		return req.ExcludedModelsLegacy
 	}
 	return req.ExcludedModelsCamel
+}
+
+func (req patchAuthFileFieldsRequest) resolvedModelAliases() *[]internalconfig.OAuthModelAlias {
+	if req.ModelAliases != nil {
+		return req.ModelAliases
+	}
+	if req.ModelAliasesLegacy != nil {
+		return req.ModelAliasesLegacy
+	}
+	return req.ModelAliasesCamel
 }
 
 func (req patchAuthFileFieldsRequest) resolvedServiceTierPassthrough() *bool {
@@ -305,6 +319,16 @@ func applyPatchAuthFileDocument(
 			delete(doc, "excluded_models")
 		} else {
 			doc["excluded_models"] = models
+		}
+	}
+	if reqModelAliases := req.resolvedModelAliases(); reqModelAliases != nil {
+		aliases := normalizeOAuthModelAliasesInput(*reqModelAliases)
+		delete(doc, "model-aliases")
+		delete(doc, "modelAliases")
+		if len(aliases) == 0 {
+			delete(doc, "model_aliases")
+		} else {
+			doc["model_aliases"] = aliases
 		}
 	}
 	if disableCoolingPresent {
@@ -789,6 +813,21 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		h.mu.RUnlock()
 		changed = true
 	}
+	if reqModelAliases := req.resolvedModelAliases(); reqModelAliases != nil {
+		if targetAuth.Metadata == nil {
+			targetAuth.Metadata = make(map[string]any)
+		}
+		normalizedAliases := normalizeOAuthModelAliasesInput(*reqModelAliases)
+		delete(targetAuth.Metadata, "model-aliases")
+		delete(targetAuth.Metadata, "modelAliases")
+		if len(normalizedAliases) == 0 {
+			delete(targetAuth.Metadata, "model_aliases")
+		} else {
+			targetAuth.Metadata["model_aliases"] = normalizedAliases
+		}
+		coreauth.SetOAuthModelAliasesAttribute(targetAuth, normalizedAliases)
+		changed = true
+	}
 
 	if !changed {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no fields to update"})
@@ -909,6 +948,15 @@ func normalizeExcludedModelsInput(models []string) []string {
 	}
 	sort.Strings(normalized)
 	return normalized
+}
+
+func normalizeOAuthModelAliasesInput(aliases []internalconfig.OAuthModelAlias) []internalconfig.OAuthModelAlias {
+	if len(aliases) == 0 {
+		return nil
+	}
+	auth := &coreauth.Auth{Attributes: make(map[string]string)}
+	coreauth.SetOAuthModelAliasesAttribute(auth, aliases)
+	return coreauth.OAuthModelAliasesFromAttributes(auth.Attributes)
 }
 
 func extractExcludedModelsFromMetadata(metadata map[string]any) []string {

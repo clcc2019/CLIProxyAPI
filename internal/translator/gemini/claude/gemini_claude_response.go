@@ -231,8 +231,12 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				// Start a new tool use content block
 				// This creates the structure for a function call in Claude format
 				// Create the tool use block with unique ID and function details
+				toolUseID := strings.TrimSpace(functionCallResult.Get("id").String())
+				if toolUseID == "" {
+					toolUseID = fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))
+				}
 				data := []byte(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, (*param).(*Params).ResponseIndex))
-				data, _ = sjson.SetBytes(data, "content_block.id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))))
+				data, _ = sjson.SetBytes(data, "content_block.id", util.SanitizeClaudeToolID(toolUseID))
 				data, _ = sjson.SetBytes(data, "content_block.name", clientToolName)
 				appendEvent("content_block_start", string(data))
 
@@ -246,8 +250,10 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		}
 	}
 
+	finish := gjson.GetBytes(rawJSON, "candidates.0.finishReason")
+	hasFinishReason := finish.Type == gjson.String && strings.TrimSpace(finish.String()) != ""
 	usageResult := gjson.GetBytes(rawJSON, "usageMetadata")
-	if usageResult.Exists() && bytes.Contains(rawJSON, []byte(`"finishReason"`)) && !(*param).(*Params).HasFinalEvents {
+	if usageResult.Exists() && hasFinishReason && !(*param).(*Params).HasFinalEvents {
 		// Only send final events if we have actually output content
 		if (*param).(*Params).HasContent {
 			if (*param).(*Params).ResponseType != 0 {
@@ -258,7 +264,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 			template := []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
 			if (*param).(*Params).SawToolCall {
 				template = []byte(`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
-			} else if finish := gjson.GetBytes(rawJSON, "candidates.0.finishReason"); finish.Exists() && finish.String() == "MAX_TOKENS" {
+			} else if finish.String() == "MAX_TOKENS" {
 				template = []byte(`{"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`)
 			}
 
@@ -304,6 +310,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	parts := root.Get("candidates.0.content.parts")
 	textBuilder := strings.Builder{}
 	thinkingBuilder := strings.Builder{}
+	thinkingSignature := ""
 	toolIDCounter := 0
 	hasToolCall := false
 
@@ -318,13 +325,17 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	}
 
 	flushThinking := func() {
-		if thinkingBuilder.Len() == 0 {
+		if thinkingBuilder.Len() == 0 && thinkingSignature == "" {
 			return
 		}
 		block := []byte(`{"type":"thinking","thinking":""}`)
 		block, _ = sjson.SetBytes(block, "thinking", thinkingBuilder.String())
+		if thinkingSignature != "" {
+			block, _ = sjson.SetBytes(block, "signature", thinkingSignature)
+		}
 		out, _ = sjson.SetRawBytes(out, "content.-1", block)
 		thinkingBuilder.Reset()
+		thinkingSignature = ""
 	}
 
 	if parts.IsArray() {
@@ -333,6 +344,9 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 				if part.Get("thought").Bool() {
 					flushText()
 					thinkingBuilder.WriteString(text.String())
+					if signature := firstResponsesSignature(part); signature != "" {
+						thinkingSignature = signature
+					}
 					continue
 				}
 				flushThinking()
@@ -349,8 +363,12 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 				upstreamToolName = util.RestoreSanitizedToolName(sanitizedNameMap, upstreamToolName)
 				clientToolName := util.MapToolName(toolNameMap, upstreamToolName)
 				toolIDCounter++
+				toolUseID := strings.TrimSpace(functionCall.Get("id").String())
+				if toolUseID == "" {
+					toolUseID = fmt.Sprintf("%s-%d", upstreamToolName, toolIDCounter)
+				}
 				toolBlock := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				toolBlock, _ = sjson.SetBytes(toolBlock, "id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, toolIDCounter)))
+				toolBlock, _ = sjson.SetBytes(toolBlock, "id", util.SanitizeClaudeToolID(toolUseID))
 				toolBlock, _ = sjson.SetBytes(toolBlock, "name", clientToolName)
 				inputRaw := "{}"
 				if args := functionCall.Get("args"); args.Exists() && gjson.Valid(args.Raw) && args.IsObject() {
@@ -359,6 +377,10 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 				toolBlock, _ = sjson.SetRawBytes(toolBlock, "input", []byte(inputRaw))
 				out, _ = sjson.SetRawBytes(out, "content.-1", toolBlock)
 				continue
+			}
+			if signature := firstResponsesSignature(part); signature != "" {
+				flushText()
+				thinkingSignature = signature
 			}
 		}
 	}
@@ -388,6 +410,15 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	}
 
 	return out
+}
+
+func firstResponsesSignature(part gjson.Result) string {
+	for _, path := range []string{"thoughtSignature", "thought_signature"} {
+		if signature := strings.TrimSpace(part.Get(path).String()); signature != "" {
+			return signature
+		}
+	}
+	return ""
 }
 
 func ClaudeTokenCount(ctx context.Context, count int64) []byte {

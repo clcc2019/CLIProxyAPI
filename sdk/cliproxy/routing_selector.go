@@ -7,7 +7,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 )
 
-func configuredCredentialSelector(strategy string, sessionAffinity bool, sessionAffinityTTL string) coreauth.Selector {
+func configuredCredentialSelector(strategy string, sessionAffinity bool, sessionAffinityTTL string, rebindOn ...string) coreauth.Selector {
 	var selector coreauth.Selector
 	switch normalizeRoutingStrategy(strategy) {
 	case "weighted-round-robin":
@@ -32,9 +32,14 @@ func configuredCredentialSelector(strategy string, sessionAffinity bool, session
 			ttl = parsed
 		}
 	}
+	rebind := ""
+	if len(rebindOn) > 0 {
+		rebind = rebindOn[0]
+	}
 	return coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
 		Fallback: selector,
 		TTL:      ttl,
+		RebindOn: rebind,
 	})
 }
 

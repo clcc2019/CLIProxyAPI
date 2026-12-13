@@ -7,6 +7,9 @@ const (
 	// Gemini represents the Google Gemini provider identifier.
 	Gemini = "gemini"
 
+	// GeminiInteractions represents the native Google Interactions API provider identifier.
+	GeminiInteractions = "gemini-interactions"
+
 	// GeminiCLI represents the Google Gemini CLI provider identifier.
 	GeminiCLI = "gemini-cli"
 
@@ -24,4 +27,7 @@ const (
 
 	// Antigravity represents the Antigravity provider identifier.
 	Antigravity = "antigravity"
+
+	// Interactions represents the Google Interactions API format identifier.
+	Interactions = "interactions"
 )

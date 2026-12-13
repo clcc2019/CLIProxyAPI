@@ -176,7 +176,33 @@ func (h *GeminiCLIAPIHandler) handleInternalStreamGenerateContent(c *gin.Context
 	modelName := modelResult.String()
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	if alt != "" {
+		stopKeepAlive()
+		keepAliveC = nil
+		stopKeepAlive = func() {}
+	}
+	defer stopKeepAlive()
+	dataChan, upstreamHeaders, errChan, bootstrapped := h.ExecuteStreamWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		rawJSON,
+		"",
+		keepAliveC,
+		func() bool {
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
+	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
 	h.forwardCLIStream(c, flusher, "", func(err error) { cliCancel(err) }, dataChan, errChan)
 	return

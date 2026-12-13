@@ -103,8 +103,8 @@ func TestCodexExecutorCompactDedupesConcurrentInFlightRequests(t *testing.T) {
 		t.Fatalf("NewRequestWithContext() error: %v", err)
 	}
 	applyCodexHeaders(nextReq, nil, "oauth-token", true, nil)
-	if got := nextReq.Header.Get(codexHeaderWindowID); got != "cache-key:1" {
-		t.Fatalf("post-dedupe %s = %q, want %q", codexHeaderWindowID, got, "cache-key:1")
+	if got := nextReq.Header.Get(codexHeaderWindowID); got != "" {
+		t.Fatalf("post-dedupe %s = %q, want %q", codexHeaderWindowID, got, "")
 	}
 }
 

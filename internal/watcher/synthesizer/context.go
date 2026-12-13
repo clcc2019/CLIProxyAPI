@@ -16,4 +16,12 @@ type SynthesisContext struct {
 	Now time.Time
 	// IDGenerator generates stable IDs for auth entries
 	IDGenerator *StableIDGenerator
+	// IncompleteFiles records files or directories that could not be read reliably.
+	IncompleteFiles map[string]struct{}
+}
+
+func (c *SynthesisContext) RecordIncompleteFile(path string) {
+	if c != nil && c.IncompleteFiles != nil {
+		c.IncompleteFiles[path] = struct{}{}
+	}
 }

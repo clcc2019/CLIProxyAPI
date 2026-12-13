@@ -14,6 +14,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
 	codexcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/common"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -103,13 +104,6 @@ func ConvertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool) 
 				hasContent = true
 			}
 
-			appendImageContent := func(dataURL string) {
-				message, _ = sjson.SetBytes(message, codexcommon.IndexedPath("content", contentIndex, "type"), "input_image")
-				message, _ = sjson.SetBytes(message, codexcommon.IndexedPath("content", contentIndex, "image_url"), dataURL)
-				contentIndex++
-				hasContent = true
-			}
-
 			appendReasoningContent := func(part gjson.Result) {
 				if messageRole != "assistant" {
 					return
@@ -139,23 +133,14 @@ func ConvertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool) 
 					case "thinking":
 						appendReasoningContent(messageContentResult)
 					case "image":
-						sourceResult := messageContentResult.Get("source")
-						if sourceResult.Exists() {
-							data := sourceResult.Get("data").String()
-							if data == "" {
-								data = sourceResult.Get("base64").String()
-							}
-							if data != "" {
-								mediaType := sourceResult.Get("media_type").String()
-								if mediaType == "" {
-									mediaType = sourceResult.Get("mime_type").String()
-								}
-								if mediaType == "" {
-									mediaType = "application/octet-stream"
-								}
-								dataURL := codexDataURL(mediaType, data)
-								appendImageContent(dataURL)
-							}
+						if imagePart, ok := codexClaudeImageInputPart(messageContentResult.Get("source")); ok {
+							flushMessage()
+							appendInputItem(imagePart)
+						}
+					case "document", "container_upload":
+						for _, documentPart := range codexClaudeToolResultDocumentParts(messageContentResult) {
+							flushMessage()
+							appendInputItem(documentPart)
 						}
 					case "tool_use":
 						flushMessage()
@@ -396,45 +381,134 @@ func codexClaudeSetToolResultOutput(item []byte, toolResult gjson.Result) []byte
 }
 
 func codexClaudeToolResultContentItems(contentResult gjson.Result) ([]byte, bool) {
-	if !contentResult.IsArray() {
+	var contentResults []gjson.Result
+	switch {
+	case contentResult.IsArray():
+		contentResults = contentResult.Array()
+	case contentResult.IsObject():
+		contentResults = []gjson.Result{contentResult}
+	default:
 		return nil, false
 	}
-	toolResultContentIndex := 0
-	toolResultContent := []byte(`[]`)
-	contentResults := contentResult.Array()
-	for k := 0; k < len(contentResults); k++ {
-		toolResultContentType := contentResults[k].Get("type").String()
-		if toolResultContentType == "image" {
-			sourceResult := contentResults[k].Get("source")
-			if sourceResult.Exists() {
-				data := sourceResult.Get("data").String()
-				if data == "" {
-					data = sourceResult.Get("base64").String()
-				}
-				if data != "" {
-					mediaType := sourceResult.Get("media_type").String()
-					if mediaType == "" {
-						mediaType = sourceResult.Get("mime_type").String()
-					}
-					if mediaType == "" {
-						mediaType = "application/octet-stream"
-					}
-					dataURL := codexDataURL(mediaType, data)
-					toolResultContent, _ = sjson.SetBytes(toolResultContent, codexcommon.IndexedPath("", toolResultContentIndex, "type"), "input_image")
-					toolResultContent, _ = sjson.SetBytes(toolResultContent, codexcommon.IndexedPath("", toolResultContentIndex, "image_url"), dataURL)
-					toolResultContentIndex++
-				}
+
+	toolResultContent := make([][]byte, 0, len(contentResults))
+	for _, content := range contentResults {
+		switch content.Get("type").String() {
+		case "image":
+			if imagePart, ok := codexClaudeImageInputPart(content.Get("source")); ok {
+				toolResultContent = append(toolResultContent, imagePart)
 			}
-		} else if toolResultContentType == "text" {
-			toolResultContent, _ = sjson.SetBytes(toolResultContent, codexcommon.IndexedPath("", toolResultContentIndex, "type"), "input_text")
-			toolResultContent, _ = sjson.SetBytes(toolResultContent, codexcommon.IndexedPath("", toolResultContentIndex, "text"), contentResults[k].Get("text").String())
-			toolResultContentIndex++
+		case "document":
+			toolResultContent = append(toolResultContent, codexClaudeToolResultDocumentParts(content)...)
+		case "text":
+			toolResultContent = append(toolResultContent, codexClaudeInputTextPart(content.Get("text").String()))
 		}
 	}
-	if toolResultContentIndex == 0 {
+	if len(toolResultContent) == 0 {
 		return nil, false
 	}
-	return toolResultContent, true
+	return codexRawJSONArray(toolResultContent), true
+}
+
+func codexClaudeImageInputPart(source gjson.Result) ([]byte, bool) {
+	if !source.Exists() {
+		return nil, false
+	}
+	part := []byte(`{"type":"input_image"}`)
+	data := source.Get("data").String()
+	if data == "" {
+		data = source.Get("base64").String()
+	}
+	switch {
+	case data != "":
+		mediaType := source.Get("media_type").String()
+		if mediaType == "" {
+			mediaType = source.Get("mime_type").String()
+		}
+		if mediaType == "" {
+			mediaType = "application/octet-stream"
+		}
+		part, _ = sjson.SetBytes(part, "image_url", codexDataURL(mediaType, data))
+	case source.Get("type").String() == "url" && translatorcommon.IsHTTPURL(source.Get("url").String()):
+		part, _ = sjson.SetBytes(part, "image_url", strings.TrimSpace(source.Get("url").String()))
+	case source.Get("type").String() == "file" && strings.TrimSpace(source.Get("file_id").String()) != "":
+		part, _ = sjson.SetBytes(part, "file_id", strings.TrimSpace(source.Get("file_id").String()))
+	default:
+		return nil, false
+	}
+	return part, true
+}
+
+const codexClaudeUnsupportedDocumentPlaceholder = "[Unsupported document content]"
+
+func codexClaudeInputTextPart(text string) []byte {
+	part := []byte(`{"type":"input_text","text":""}`)
+	part, _ = sjson.SetBytes(part, "text", text)
+	return part
+}
+
+func codexClaudeToolResultDocumentParts(part gjson.Result) [][]byte {
+	if text, ok := translatorcommon.ClaudeDocumentTextBlock(part); ok {
+		return [][]byte{codexClaudeInputTextPart(text)}
+	}
+	var items [][]byte
+	if translatorcommon.ExpandClaudeContentDocument(
+		part,
+		func(text string) { items = append(items, codexClaudeInputTextPart(text)) },
+		func(image gjson.Result) ([]byte, bool) {
+			return codexClaudeImageInputPart(image.Get("source"))
+		},
+		func(image []byte) { items = append(items, image) },
+		nil,
+	) {
+		return items
+	}
+	if document, ok := codexClaudeDocumentInputFile(part); ok {
+		return [][]byte{document}
+	}
+	return [][]byte{codexClaudeInputTextPart(codexClaudeUnsupportedDocumentPlaceholder)}
+}
+
+func codexClaudeDocumentInputFile(part gjson.Result) ([]byte, bool) {
+	source := part.Get("source")
+	filename := strings.TrimSpace(part.Get("filename").String())
+	if filename == "" {
+		filename = strings.TrimSpace(part.Get("title").String())
+	}
+	switch source.Get("type").String() {
+	case "base64":
+		mediaType := strings.TrimSpace(source.Get("media_type").String())
+		if !strings.EqualFold(mediaType, "application/pdf") {
+			return nil, false
+		}
+		data := source.Get("data").String()
+		if data == "" {
+			data = source.Get("base64").String()
+		}
+		if data == "" {
+			return nil, false
+		}
+		if filename == "" {
+			filename = "document.pdf"
+		}
+		document := []byte(`{"type":"input_file","file_data":"","filename":""}`)
+		document, _ = sjson.SetBytes(document, "file_data", codexDataURL(mediaType, data))
+		document, _ = sjson.SetBytes(document, "filename", filename)
+		return document, true
+	case "url":
+		fileURL := strings.TrimSpace(source.Get("url").String())
+		if !translatorcommon.IsHTTPURL(fileURL) {
+			return nil, false
+		}
+		document := []byte(`{"type":"input_file","file_url":""}`)
+		document, _ = sjson.SetBytes(document, "file_url", fileURL)
+		if filename != "" {
+			document, _ = sjson.SetBytes(document, "filename", filename)
+		}
+		return document, true
+	default:
+		return nil, false
+	}
 }
 
 func codexClaudeToolSearchOutputTools(content gjson.Result) []byte {

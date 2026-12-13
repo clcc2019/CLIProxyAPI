@@ -13,7 +13,7 @@ import (
 )
 
 // CodexAutoExecutor routes Codex requests to the websocket transport when the
-// selected auth enables websockets and the request prefers websocket upstream.
+// downstream uses WebSocket and the selected auth enables websockets.
 // Other requests use the legacy HTTP implementation.
 //
 // The dispatcher intentionally owns both transports as dependencies rather
@@ -133,11 +133,8 @@ func (e *CodexAutoExecutor) ResetAuthContinuity(authID string) {
 	}
 }
 
-// codexUseWebsocketTransport returns true when the request context prefers
-// websocket upstream AND the resolved auth has websockets enabled. Both gates
-// must hold; downstream websocket requests imply the upstream preference, while
-// SSE clients can opt into websocket upstream without changing downstream
-// websocket semantics.
+// codexUseWebsocketTransport keeps HTTP/SSE requests on the HTTP transport,
+// matching the community dispatcher. A preference alone cannot change transports.
 func codexUseWebsocketTransport(ctx context.Context, auth *cliproxyauth.Auth) bool {
 	if !codexWebsocketsEnabled(auth) {
 		return false
@@ -145,13 +142,11 @@ func codexUseWebsocketTransport(ctx context.Context, auth *cliproxyauth.Auth) bo
 	if !codexWebsocketUpstreamSupported(auth) {
 		return false
 	}
-	return cliproxyexecutor.PreferUpstreamWebsocket(ctx)
+	return cliproxyexecutor.DownstreamWebsocket(ctx)
 }
 
-// codexWebsocketUpstreamSupported reports whether the resolved upstream base URL
-// supports the official ChatGPT Codex websocket transport. Custom Responses
-// backends such as Azure only accept HTTP/SSE and reject websocket upgrades
-// with redirects.
+// codexWebsocketUpstreamSupported excludes known HTTP-only Azure endpoints.
+// Other custom upstreams honor the explicit websockets setting like the community executor.
 func codexWebsocketUpstreamSupported(auth *cliproxyauth.Auth) bool {
 	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "azure") {
 		return false
@@ -164,13 +159,7 @@ func codexWebsocketUpstreamSupported(auth *cliproxyauth.Auth) bool {
 	if codexMatchesAzureResponsesBaseURL(baseURL) {
 		return false
 	}
-	const chatGPTCodexBackend = "https://chatgpt.com/backend-api/codex"
-	if strings.EqualFold(baseURL, chatGPTCodexBackend) {
-		return true
-	}
-	// API-key entries with a non-ChatGPT base URL must stay on HTTP even when
-	// config explicitly sets websockets=true.
-	return !codexIsAPIKeyAuth(auth)
+	return true
 }
 
 // codexWebsocketsEnabled reads the "websockets" (or legacy "websocket") flag

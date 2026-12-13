@@ -794,28 +794,6 @@ func TestCodexDetachUpstreamContextDoesNotDrainDeadline(t *testing.T) {
 	}
 }
 
-func TestCodexShouldRetryStreamReadBeforePayloadOnHTTP2InternalError(t *testing.T) {
-	err := errors.New("stream error: stream ID 33; INTERNAL_ERROR; received from peer")
-	if !codexShouldRetryStreamRead(context.Background(), err, false, false, nil, false, 0) {
-		t.Fatal("expected HTTP/2 internal stream read error before payload to be retryable")
-	}
-	if codexShouldRetryStreamRead(context.Background(), err, true, false, nil, false, 0) {
-		t.Fatal("must not retry after payload was emitted")
-	}
-	if codexShouldRetryStreamRead(context.Background(), err, false, true, nil, false, 0) {
-		t.Fatal("must not retry after response.completed was observed")
-	}
-	if !codexShouldRetryStreamRead(context.Background(), err, false, false, nil, false, codexHTTPMaxStreamReadRetries-1) {
-		t.Fatal("must still retry before max stream attempts")
-	}
-	if codexShouldRetryStreamRead(context.Background(), err, false, false, nil, false, codexHTTPMaxStreamReadRetries) {
-		t.Fatal("must not retry after max attempts")
-	}
-	if codexHTTPMaxStreamReadRetries != 5 {
-		t.Fatalf("stream retry budget = %d, want official default 5", codexHTTPMaxStreamReadRetries)
-	}
-}
-
 type codexCountingReadCloser struct {
 	reader    *bytes.Reader
 	bytesRead int

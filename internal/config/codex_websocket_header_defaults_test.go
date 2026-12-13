@@ -30,9 +30,6 @@ codex-header-defaults:
 	if got := cfg.CodexHeaderDefaults.BetaFeatures; got != "feature-a,feature-b" {
 		t.Fatalf("BetaFeatures = %q, want %q", got, "feature-a,feature-b")
 	}
-	if cfg.CodexHeaderDefaults.IncludeTimingMetrics == nil || !*cfg.CodexHeaderDefaults.IncludeTimingMetrics {
-		t.Fatalf("IncludeTimingMetrics = %v, want true", cfg.CodexHeaderDefaults.IncludeTimingMetrics)
-	}
 }
 
 func TestLoadConfigOptional_CodexIdentityConfuse(t *testing.T) {

@@ -31,16 +31,6 @@ func codexStreamClosedBeforeCompletedErr() error {
 	return statusErr{code: http.StatusRequestTimeout, msg: "stream error: stream disconnected before completion: stream closed before response.completed"}
 }
 
-func codexShouldRetryStreamRead(ctx context.Context, err error, emittedPayload bool, completedStreamObserved bool, pendingTerminalErr error, terminalFailure bool, attempt int) bool {
-	if err == nil || emittedPayload || completedStreamObserved || pendingTerminalErr != nil || terminalFailure {
-		return false
-	}
-	if attempt >= codexHTTPMaxStreamReadRetries {
-		return false
-	}
-	return codexShouldRetryHTTPTransportError(ctx, err)
-}
-
 func codexUnauthorizedRetryAlreadyUsed(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -149,6 +139,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if nativeRequest {
 		ctx = contextWithCodexNativeClientRequest(ctx)
 	}
+	sessionInstructionKey := codexSessionInstructionKey(ctx, from, req, opts, body)
+	body = applyCodexSessionInstructionBaseline(body, sessionInstructionKey)
 
 	var deferredReasoning codexDeferredReasoningEffort
 	body, deferredReasoning, err = applyCodexThinkingWithInstructionsDeferred(body, req, from.String(), to.String(), e.Identifier())
@@ -159,6 +151,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	body = helps.ApplyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+	rememberCodexSessionInstructions(body, sessionInstructionKey)
 	body = normalizeCodexInstructions(body)
 	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
@@ -287,6 +280,8 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	if nativeRequest {
 		ctx = contextWithCodexNativeClientRequest(ctx)
 	}
+	sessionInstructionKey := codexSessionInstructionKey(ctx, from, req, opts, body)
+	body = applyCodexSessionInstructionBaseline(body, sessionInstructionKey)
 
 	var deferredReasoning codexDeferredReasoningEffort
 	body, deferredReasoning, err = applyCodexThinkingWithInstructionsDeferred(body, req, from.String(), to.String(), e.Identifier())
@@ -297,6 +292,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	body = helps.ApplyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+	rememberCodexSessionInstructions(body, sessionInstructionKey)
 	body = normalizeCodexInstructions(body)
 	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
@@ -450,6 +446,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if nativeRequest {
 		upstreamCtx = contextWithCodexNativeClientRequest(upstreamCtx)
 	}
+	sessionInstructionKey := codexSessionInstructionKey(upstreamCtx, from, req, opts, body)
+	body = applyCodexSessionInstructionBaseline(body, sessionInstructionKey)
 
 	var deferredReasoning codexDeferredReasoningEffort
 	body, deferredReasoning, err = applyCodexThinkingWithInstructionsDeferred(body, req, from.String(), to.String(), e.Identifier())
@@ -460,6 +458,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	body = helps.ApplyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+	rememberCodexSessionInstructions(body, sessionInstructionKey)
 	body = normalizeCodexInstructions(body)
 	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
@@ -635,7 +634,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			usageWarningFilter := newCodexUsageWarningStreamFilter()
 			terminalFailure := false
 			var terminalFailureErr error
-			var retryableResponseFailedErr error
 			emittedPayload := false
 			completedStreamObserved := false
 			// pendingTerminalErr captures the terminal upstream error observed
@@ -670,7 +668,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					return nil
 				}
-				eventType := codexEventType(eventData)
+				eventData, eventType := normalizeCodexWebsocketCompletion(eventData)
 				reporter.SetCodexResponseMetadata(codexServerModelFromResponseData(eventData), false)
 				if codexConsumesUpstreamControlEvent(upstreamCtx, auth, eventData) {
 					return nil
@@ -690,13 +688,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 						codexPublishRateLimitsFromErrorBody(upstreamCtx, auth, eventData)
 						if eventType == "response.failed" {
 							clearCodexReasoningReplayOnInvalidSignature(replayScope, reasoningReplayApplied, terminalErr.StatusCode(), normalizeCodexResponseFailedErrorBody(eventData))
-							if !emittedPayload && codexResponseFailedEventIsRetryable(eventData) {
-								// codex-rs treats an otherwise unclassified response.failed as
-								// a retryable logical-turn error. Do not forward it: the next
-								// attempt replaces this pre-output turn atomically.
-								retryableResponseFailedErr = terminalErr
-								return terminalErr
-							}
 						}
 						terminalFailure = true
 						terminalFailureErr = terminalErr
@@ -785,41 +776,6 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				if retryPrepared {
 					continue
 				}
-			}
-			if retryableResponseFailedErr != nil {
-				if streamAttempt < codexHTTPMaxStreamReadRetries {
-					helps.LogWithRequestID(ctx).Debugf("codex executor: retrying stream after retryable response.failed (attempt=%d/%d): %v", streamAttempt+1, codexHTTPMaxStreamReadRetries, retryableResponseFailedErr)
-					if errSleep := codexSleepBeforeHTTPRetry(upstreamCtx, streamAttempt+1); errSleep != nil {
-						if codexRequestContextDone(ctx, errSleep) {
-							return
-						}
-						codexRecordAPIResponseError(ctx, e.cfg, errSleep)
-						reporter.PublishFailureWithError(upstreamCtx, errSleep)
-						_ = send(cliproxyexecutor.StreamChunk{Err: errSleep})
-						reporter.EnsurePublished(upstreamCtx)
-						return
-					}
-					continue
-				}
-				codexRecordAPIResponseError(ctx, e.cfg, retryableResponseFailedErr)
-				reporter.PublishFailureWithError(upstreamCtx, retryableResponseFailedErr)
-				_ = send(cliproxyexecutor.StreamChunk{Err: retryableResponseFailedErr})
-				reporter.EnsurePublished(upstreamCtx)
-				return
-			}
-			if codexShouldRetryStreamRead(ctx, errRead, emittedPayload, completedStreamObserved, pendingTerminalErr, terminalFailure, streamAttempt) {
-				helps.LogWithRequestID(ctx).Debugf("codex executor: retrying stream after transport read error (attempt=%d/%d): %v", streamAttempt+1, codexHTTPMaxStreamReadRetries, errRead)
-				if errSleep := codexSleepBeforeHTTPRetry(upstreamCtx, streamAttempt+1); errSleep != nil {
-					if codexRequestContextDone(ctx, errSleep) {
-						return
-					}
-					codexRecordAPIResponseError(ctx, e.cfg, errSleep)
-					reporter.PublishFailureWithError(upstreamCtx, errSleep)
-					_ = send(cliproxyexecutor.StreamChunk{Err: errSleep})
-					reporter.EnsurePublished(upstreamCtx)
-					return
-				}
-				continue
 			}
 			if errRead != nil {
 				if codexRequestContextDone(ctx, errRead) {

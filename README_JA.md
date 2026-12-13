@@ -45,6 +45,7 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 
 - OpenAI Chat CompletionsおよびResponses APIエンドポイント
 - Claude Messagesおよびトークン計数エンドポイント
+- Gemini `generateContent`/`streamGenerateContent` エンドポイントと、Gemini API・Vertex AI・`interactions-api-key` 認証情報によるネイティブ Gemini Interactions（`POST /v1beta/interactions`）
 - OpenAI Codex（GPTモデル）のOAuthサポート（デバイスコードログインがデフォルト、ブラウザーコールバックも利用可能）
 - OAuthログインによるClaude Codeサポート
 - OAuthログインによるGrok Buildサポート

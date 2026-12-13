@@ -3,7 +3,6 @@ package auth
 import (
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 )
 
@@ -45,9 +44,6 @@ func NewCodexClientFeatures(metadata map[string]string) CodexClientFeatures {
 		"x-codex-installation-id",
 	)
 	installationExplicit := installationID != ""
-	if installationID == "" {
-		installationID = uuid.NewString()
-	}
 
 	return CodexClientFeatures{
 		InstallationID:       installationID,
@@ -56,37 +52,6 @@ func NewCodexClientFeatures(metadata map[string]string) CodexClientFeatures {
 		OriginatorExplicit:   originatorExplicit,
 		UserAgentExplicit:    userAgentExplicit,
 		InstallationExplicit: installationExplicit,
-	}
-}
-
-func (f CodexClientFeatures) AddToMetadata(metadata map[string]any) {
-	if metadata == nil {
-		return
-	}
-	if f.InstallationID != "" {
-		metadata["installation_id"] = f.InstallationID
-	}
-	if f.OriginatorExplicit && f.Originator != "" {
-		metadata["originator"] = f.Originator
-	}
-	if f.UserAgentExplicit && f.UserAgent != "" {
-		metadata["user_agent"] = f.UserAgent
-	}
-}
-
-func (f CodexClientFeatures) AddToAttributes(attrs map[string]string) {
-	if attrs == nil {
-		return
-	}
-	if f.InstallationID != "" {
-		attrs["header:X-Codex-Installation-Id"] = f.InstallationID
-	}
-	if f.OriginatorExplicit && f.Originator != "" {
-		attrs["originator"] = f.Originator
-		attrs["header:Originator"] = f.Originator
-	}
-	if f.UserAgentExplicit && f.UserAgent != "" {
-		attrs["header:User-Agent"] = f.UserAgent
 	}
 }
 

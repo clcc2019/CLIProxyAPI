@@ -60,6 +60,8 @@ func normalizeImportedAuthMetadata(metadata map[string]any) (map[string]any, boo
 		"priority",
 		"note",
 		"excluded_models",
+		"model_aliases",
+		"model-aliases",
 		"headers",
 		"websockets",
 		"websocket",

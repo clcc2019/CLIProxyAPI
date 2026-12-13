@@ -63,8 +63,8 @@ func TestRefreshCodexRemoteCatalogUsesAccountScopedModels(t *testing.T) {
 		if got := req.Header.Get("Authorization"); got != "Bearer access-test" {
 			t.Errorf("Authorization = %q", got)
 		}
-		if got := req.Header.Get(misc.CodexResidencyHeader); got != "us" {
-			t.Errorf("residency = %q, want us", got)
+		if got := req.Header.Get(misc.CodexResidencyHeader); got != "eu" {
+			t.Errorf("residency = %q, want eu", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"models":[{"slug":"gpt-5.6-sol","display_name":"Account Sol","supports_parallel_tool_calls":false,"use_responses_lite":false}]}`))
@@ -73,7 +73,7 @@ func TestRefreshCodexRemoteCatalogUsesAccountScopedModels(t *testing.T) {
 
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(codexRemoteModelsTestExecutor{})
-	service := &Service{coreManager: manager, cfg: &config.Config{CodexHeaderDefaults: config.CodexHeaderDefaults{Residency: "us"}}}
+	service := &Service{coreManager: manager, cfg: &config.Config{}}
 	auth := &coreauth.Auth{
 		ID:       "auth-remote-catalog",
 		Provider: "codex",

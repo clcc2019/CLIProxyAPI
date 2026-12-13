@@ -118,6 +118,144 @@ func FinalizeStreamResult(result *coreexecutor.StreamResult, completed bool) {
 	}
 }
 
+// WriteSSEKeepAlive writes one standard SSE comment heartbeat.
+func WriteSSEKeepAlive(c *gin.Context) bool {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	_, errWrite := c.Writer.Write(defaultSSEKeepAlive)
+	return errWrite == nil
+}
+
+// WriteCommittedStreamError writes a terminal error as an SSE data frame after
+// response headers have already been committed.
+func WriteCommittedStreamError(c *gin.Context, flusher http.Flusher, errMsg *interfaces.ErrorMessage) {
+	if c == nil || c.Writer == nil || errMsg == nil {
+		return
+	}
+	errText := "upstream stream failed"
+	if errMsg.Error != nil {
+		errText = errMsg.Error.Error()
+	}
+	WriteSSEDataFrame(c.Writer, BuildErrorResponseBody(errMsg.StatusCode, errText))
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// ExecuteStreamWithPreFTKeepAlive starts stream bootstrap asynchronously and may
+// emit SSE heartbeats until the first upstream bytes are available.
+func (h *BaseAPIHandler) ExecuteStreamWithPreFTKeepAlive(
+	c *gin.Context,
+	cliCtx context.Context,
+	cliCancel APIHandlerCancelFunc,
+	handlerType, modelName string,
+	rawJSON []byte,
+	alt string,
+	keepAliveC <-chan time.Time,
+	writeKeepAlive func() bool,
+) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage, bool) {
+	if keepAliveC == nil {
+		data, headers, errs := h.ExecuteStreamWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
+		return data, headers, errs, true
+	}
+
+	type bootstrapResult struct {
+		data    <-chan []byte
+		headers http.Header
+		errs    <-chan *interfaces.ErrorMessage
+	}
+	resultCh := make(chan bootstrapResult, 1)
+	go func() {
+		data, headers, errs := h.ExecuteStreamWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
+		resultCh <- bootstrapResult{data: data, headers: headers, errs: errs}
+	}()
+
+	requestCtx := context.Background()
+	if c != nil && c.Request != nil {
+		requestCtx = c.Request.Context()
+	}
+	for {
+		select {
+		case <-requestCtx.Done():
+			if cliCancel != nil {
+				cliCancel(requestCtx.Err())
+			}
+			<-resultCh
+			return nil, nil, nil, false
+		case result := <-resultCh:
+			return result.data, result.headers, result.errs, true
+		case <-keepAliveC:
+			if writeKeepAlive != nil && !writeKeepAlive() {
+				if cliCancel != nil {
+					cliCancel(context.Canceled)
+				}
+				<-resultCh
+				return nil, nil, nil, false
+			}
+		}
+	}
+}
+
+// ExecuteStreamResultWithPreFTKeepAlive is the direct StreamResult counterpart
+// of ExecuteStreamWithPreFTKeepAlive.
+func (h *BaseAPIHandler) ExecuteStreamResultWithPreFTKeepAlive(
+	c *gin.Context,
+	cliCtx context.Context,
+	cliCancel APIHandlerCancelFunc,
+	handlerType, modelName string,
+	rawJSON []byte,
+	alt string,
+	keepAliveC <-chan time.Time,
+	writeKeepAlive func() bool,
+) (*coreexecutor.StreamResult, *interfaces.ErrorMessage, bool) {
+	if keepAliveC == nil {
+		result, errMsg := h.ExecuteStreamResultWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
+		return result, errMsg, true
+	}
+
+	type bootstrapResult struct {
+		stream *coreexecutor.StreamResult
+		errMsg *interfaces.ErrorMessage
+	}
+	resultCh := make(chan bootstrapResult, 1)
+	go func() {
+		stream, errMsg := h.ExecuteStreamResultWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
+		resultCh <- bootstrapResult{stream: stream, errMsg: errMsg}
+	}()
+
+	requestCtx := context.Background()
+	if c != nil && c.Request != nil {
+		requestCtx = c.Request.Context()
+	}
+	for {
+		select {
+		case <-requestCtx.Done():
+			if cliCancel != nil {
+				cliCancel(requestCtx.Err())
+			}
+			result := <-resultCh
+			if result.stream != nil {
+				FinalizeStreamResult(result.stream, false)
+			}
+			return nil, nil, false
+		case result := <-resultCh:
+			return result.stream, result.errMsg, true
+		case <-keepAliveC:
+			if writeKeepAlive != nil && !writeKeepAlive() {
+				if cliCancel != nil {
+					cliCancel(context.Canceled)
+				}
+				result := <-resultCh
+				if result.stream != nil {
+					FinalizeStreamResult(result.stream, false)
+				}
+				return nil, nil, false
+			}
+		}
+	}
+}
+
 func PendingStreamError(errs <-chan *interfaces.ErrorMessage) (*interfaces.ErrorMessage, bool) {
 	if errs == nil {
 		return nil, false

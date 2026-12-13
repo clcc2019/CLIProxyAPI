@@ -863,13 +863,13 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 	// Use request ID if provided, otherwise use sequential ID
 	var idPart string
 	if len(requestID) > 0 && requestID[0] != "" {
-		idPart = requestID[0]
+		idPart = l.sanitizeForFilename(requestID[0])
 	} else {
 		id := requestLogID.Add(1)
 		idPart = fmt.Sprintf("%d", id)
 	}
 
-	return fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart)
+	return filepath.Base(fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart))
 }
 
 // sanitizeForFilename replaces characters that are not safe for filenames.
@@ -881,7 +881,7 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 //   - string: A sanitized filename
 func (l *FileRequestLogger) sanitizeForFilename(path string) string {
 	// Replace slashes with hyphens
-	sanitized := strings.ReplaceAll(path, "/", "-")
+	sanitized := strings.NewReplacer("/", "-", "\\", "-").Replace(path)
 
 	// Replace colons with hyphens
 	sanitized = strings.ReplaceAll(sanitized, ":", "-")
@@ -889,11 +889,15 @@ func (l *FileRequestLogger) sanitizeForFilename(path string) string {
 	// Replace other problematic characters with hyphens
 	sanitized = filenameUnsafeCharPattern.ReplaceAllString(sanitized, "-")
 
+	// Parent directory sequences must not survive even on Windows.
+	for strings.Contains(sanitized, "..") {
+		sanitized = strings.ReplaceAll(sanitized, "..", "-")
+	}
 	// Remove multiple consecutive hyphens
 	sanitized = filenameMultiDashPattern.ReplaceAllString(sanitized, "-")
 
 	// Remove leading/trailing hyphens
-	sanitized = strings.Trim(sanitized, "-")
+	sanitized = strings.Trim(sanitized, "-.")
 
 	// Handle empty result
 	if sanitized == "" {

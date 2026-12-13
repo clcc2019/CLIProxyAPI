@@ -8,6 +8,7 @@ package claude
 import (
 	"strings"
 
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	"github.com/tidwall/gjson"
@@ -93,6 +94,37 @@ func ConvertClaudeRequestToCLI(modelName string, inputRawJSON []byte, _ bool) []
 						part, _ = sjson.SetBytes(part, "text", contentResult.Get("text").String())
 						contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 
+					case "document":
+						emitText := func(text string) {
+							part := []byte(`{"text":""}`)
+							part, _ = sjson.SetBytes(part, "text", text)
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+						if text, ok := translatorcommon.ClaudeDocumentTextBlock(contentResult); ok {
+							emitText(text)
+							return true
+						}
+						if translatorcommon.ExpandClaudeContentDocument(
+							contentResult,
+							emitText,
+							func(image gjson.Result) ([]byte, bool) {
+								part := geminiCLIClaudeInlineMediaPart(image)
+								return part, part != nil
+							},
+							func(part []byte) { contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part) },
+							nil,
+						) {
+							return true
+						}
+						if part := geminiCLIClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+
+					case "container_upload":
+						if part := geminiCLIClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
+						}
+
 					case "tool_use":
 						functionName := util.SanitizeFunctionName(contentResult.Get("name").String())
 						functionArgs := contentResult.Get("input").String()
@@ -132,16 +164,8 @@ func ConvertClaudeRequestToCLI(modelName string, inputRawJSON []byte, _ bool) []
 						}
 
 					case "image":
-						source := contentResult.Get("source")
-						if source.Get("type").String() == "base64" {
-							mimeType := source.Get("media_type").String()
-							data := source.Get("data").String()
-							if mimeType != "" && data != "" {
-								part := []byte(`{"inlineData":{"mime_type":"","data":""}}`)
-								part, _ = sjson.SetBytes(part, "inlineData.mime_type", mimeType)
-								part, _ = sjson.SetBytes(part, "inlineData.data", data)
-								contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
-							}
+						if part := geminiCLIClaudeInlineMediaPart(contentResult); part != nil {
+							contentJSON, _ = sjson.SetRawBytes(contentJSON, "parts.-1", part)
 						}
 					}
 					return true
@@ -254,4 +278,30 @@ func ConvertClaudeRequestToCLI(modelName string, inputRawJSON []byte, _ bool) []
 
 	out = common.AttachDefaultSafetySettings(out, "request.safetySettings")
 	return out
+}
+
+func geminiCLIClaudeInlineMediaPart(block gjson.Result) []byte {
+	blockType := block.Get("type").String()
+	if blockType != "image" && blockType != "document" && blockType != "container_upload" {
+		return nil
+	}
+	source := block.Get("source")
+	if source.Get("type").String() != "base64" {
+		return nil
+	}
+	data := source.Get("data").String()
+	if data == "" {
+		return nil
+	}
+	mimeType := source.Get("media_type").String()
+	if mimeType == "" {
+		mimeType = source.Get("mime_type").String()
+	}
+	if blockType != "image" && mimeType == "" {
+		return nil
+	}
+	part := []byte(`{"inlineData":{"mime_type":"","data":""}}`)
+	part, _ = sjson.SetBytes(part, "inlineData.mime_type", mimeType)
+	part, _ = sjson.SetBytes(part, "inlineData.data", data)
+	return part
 }

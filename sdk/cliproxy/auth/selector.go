@@ -546,6 +546,91 @@ func AuthAvailableForModel(auth *Auth, model string, now time.Time) bool {
 	return !blocked
 }
 
+func shouldRebindSessionAffinityOnError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	if isModelSupportResultError(err) {
+		return true
+	}
+	text := strings.ToLower(strings.TrimSpace(err.Code + " " + err.Message))
+	for _, marker := range []string{
+		"invalid_grant",
+		"invalid grant",
+		"credit_balance_too_low",
+		"insufficient_credit",
+		"model_not_supported",
+		"unsupported model",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	switch statusCodeFromResult(err) {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(candidates []*Auth, model, authID string, now time.Time) bool {
+	if s == nil || (!s.rebindOnQuotaOnly && !s.rebindOnNever) || strings.TrimSpace(authID) == "" {
+		return false
+	}
+	var candidate *Auth
+	for _, item := range candidates {
+		if item != nil && item.ID == authID {
+			candidate = item
+			break
+		}
+	}
+	if candidate == nil || candidate.IsDisabled() {
+		return false
+	}
+	if candidate.Quota.Exceeded && (candidate.Quota.NextRecoverAt.IsZero() || candidate.Quota.NextRecoverAt.After(now)) {
+		return false
+	}
+	if shouldRebindSessionAffinityOnError(candidate.LastError) {
+		return false
+	}
+	if model != "" && len(candidate.ModelStates) > 0 {
+		state := candidate.ModelStates[model]
+		if state == nil {
+			state = candidate.ModelStates[canonicalModelKey(model)]
+		}
+		if state != nil {
+			if state.Status == StatusDisabled {
+				return false
+			}
+			if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+				return false
+			}
+			if shouldRebindSessionAffinityOnError(state.LastError) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *SessionAffinitySelector) unavailableBoundAuthError(candidates []*Auth, model, authID string, now time.Time) *Error {
+	if s != nil && (s.rebindOnQuotaOnly || s.rebindOnNever) && s.shouldPreserveBindingWhenUnavailable(candidates, model, authID, now) {
+		return &Error{
+			Code:       "session_auth_retry",
+			Message:    "bound session credential is transiently unavailable",
+			Retryable:  false,
+			HTTPStatus: http.StatusServiceUnavailable,
+		}
+	}
+	return &Error{
+		Code:       "session_auth_unavailable",
+		Message:    "bound session credential is unavailable",
+		Retryable:  false,
+		HTTPStatus: http.StatusTooManyRequests,
+	}
+}
+
 // sessionPattern matches Claude Code user_id format:
 // user_{hash}_account__session_{uuid}
 var sessionPattern = regexp.MustCompile(`_session_([a-f0-9-]+)$`)
@@ -562,13 +647,37 @@ type SessionAffinitySelector struct {
 	cache    *SessionCache
 	// lcp keeps a bounded Merkle-prefix index for requests that do not carry a
 	// stable session ID (and for forks whose explicit ID changes).
-	lcp *cliproxysession.MerklePrefixMatcher
+	lcp               *cliproxysession.MerklePrefixMatcher
+	rebindOnQuotaOnly bool
+	rebindOnNever     bool
+}
+
+const (
+	// SessionAffinityRebindOnAny rebinds an established session on any failure.
+	SessionAffinityRebindOnAny = "any"
+	// SessionAffinityRebindOnQuota preserves bindings across transient failures
+	// while still rebinding for quota and authentication failures.
+	SessionAffinityRebindOnQuota = "quota"
+	// SessionAffinityRebindOnNever never moves an established session binding.
+	SessionAffinityRebindOnNever = "never"
+)
+
+func normalizeSessionAffinityRebindOn(value string) string {
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	if normalized == SessionAffinityRebindOnQuota {
+		return SessionAffinityRebindOnQuota
+	}
+	if normalized == SessionAffinityRebindOnNever {
+		return SessionAffinityRebindOnNever
+	}
+	return SessionAffinityRebindOnAny
 }
 
 // SessionAffinityConfig configures the session affinity selector.
 type SessionAffinityConfig struct {
 	Fallback Selector
 	TTL      time.Duration
+	RebindOn string
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -587,10 +696,13 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	if cfg.TTL <= 0 {
 		cfg.TTL = time.Hour
 	}
+	rebindMode := normalizeSessionAffinityRebindOn(cfg.RebindOn)
 	return &SessionAffinitySelector{
-		fallback: cfg.Fallback,
-		cache:    NewSessionCache(cfg.TTL),
-		lcp:      cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
+		fallback:          cfg.Fallback,
+		cache:             NewSessionCache(cfg.TTL),
+		lcp:               cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
+		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
+		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
 	}
 }
 
@@ -661,6 +773,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// intentionally scoped to provider/caller, so opaque client prompts cannot
 	// become cross-tenant global routing keys.
 	var lcpTurns []cliproxysession.CanonicalTurn
+	preserveBindingAuthID := ""
 	lcpNamespace := strings.ToLower(strings.TrimSpace(provider))
 	if scope := metadataStringValue(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey); scope != "" {
 		lcpNamespace += "::" + scope
@@ -668,13 +781,24 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if s.lcp != nil && len(opts.OriginalRequest) > 0 {
 		lcpTurns = cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
 		if match, ok := s.lcp.Match(lcpNamespace, lcpTurns); ok && match.AuthID != "" {
+			matchedAvailable := false
 			for _, candidate := range available {
 				if candidate != nil && candidate.ID == match.AuthID {
+					matchedAvailable = true
 					if primaryID != "" {
 						s.cache.Set(sessionAffinityCacheKey(provider, primaryID, opts.Metadata), candidate.ID)
 					}
 					return candidate, nil
 				}
+			}
+			if !matchedAvailable && s.shouldPreserveBindingWhenUnavailable(availabilityCandidates, model, match.AuthID, now) {
+				preserveBindingAuthID = match.AuthID
+				forceNewUpstreamSessionForNextCredential(&opts)
+				infoLog("session-affinity: LCP binding transiently unavailable, failover without rebinding | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.AuthID, provider, model)
+			}
+			if !matchedAvailable && s.rebindOnNever {
+				infoLog("session-affinity: LCP binding unavailable, refusing failover | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(match.SessionID), match.AuthID, provider, model)
+				return nil, s.unavailableBoundAuthError(availabilityCandidates, model, match.AuthID, now)
 			}
 		}
 	}
@@ -689,11 +813,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				return auth, nil
 			}
 		}
+		if s.rebindOnNever {
+			infoLog("session-affinity: cache hit but auth unavailable, refusing failover | session=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, provider, model)
+			return nil, s.unavailableBoundAuthError(availabilityCandidates, model, cachedAuthID, now)
+		}
 		// Cached auth not available, reselect via fallback selector for even distribution
 		forceNewUpstreamSessionForNextCredential(&opts)
 		auth, err := s.fallback.Pick(ctx, provider, model, opts, auths)
 		if err != nil {
 			return nil, err
+		}
+		if s.shouldPreserveBindingWhenUnavailable(availabilityCandidates, model, cachedAuthID, now) {
+			infoLog("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
+			return auth, nil
 		}
 		s.cache.Set(cacheKey, auth.ID)
 		infoLog("session-affinity: cache hit but auth unavailable, reselected | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
@@ -718,6 +850,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					return auth, nil
 				}
 			}
+			if s.rebindOnNever {
+				infoLog("session-affinity: fallback cache hit but auth unavailable, refusing failover | session=%s fallback=%s bound_auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, provider, model)
+				return nil, s.unavailableBoundAuthError(availabilityCandidates, model, cachedAuthID, now)
+			}
+			if !s.shouldPreserveBindingWhenUnavailable(availabilityCandidates, model, cachedAuthID, now) {
+				preserveBindingAuthID = ""
+			} else {
+				preserveBindingAuthID = cachedAuthID
+			}
 			forceNewUpstreamSessionForNextCredential(&opts)
 		}
 	}
@@ -733,11 +874,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if forceFreshUpstream {
 		consumeForceNewMarkers(s.cache, cacheKey, fallbackKey)
 	}
-	s.cache.Set(cacheKey, auth.ID)
-	if s.lcp != nil && len(lcpTurns) > 0 {
-		s.lcp.Bind(lcpNamespace, lcpTurns, auth.ID)
+	if preserveBindingAuthID == "" {
+		s.cache.Set(cacheKey, auth.ID)
+		if s.lcp != nil && len(lcpTurns) > 0 {
+			s.lcp.Bind(lcpNamespace, lcpTurns, auth.ID)
+		}
+		infoLog("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
+	} else {
+		infoLog("session-affinity: transient failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), preserveBindingAuthID, auth.ID, provider, model)
 	}
-	infoLog("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 	return auth, nil
 }
 
@@ -777,6 +922,9 @@ func (s *SessionAffinitySelector) Stop() {
 // InvalidateAuth removes all session bindings for a specific auth.
 // Called when an auth becomes rate-limited or unavailable.
 func (s *SessionAffinitySelector) InvalidateAuth(authID string) {
+	if s != nil && s.rebindOnNever {
+		return
+	}
 	if s.cache != nil {
 		s.cache.InvalidateAuth(authID)
 	}

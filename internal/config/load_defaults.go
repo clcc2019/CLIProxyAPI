@@ -1,7 +1,16 @@
 package config
 
+// EffectiveAuthFileMaxConcurrency returns the limit for local authentication files.
+func (cfg *Config) EffectiveAuthFileMaxConcurrency() int {
+	if cfg == nil || cfg.AuthFileMaxConcurrency <= 0 {
+		return 1
+	}
+	return cfg.AuthFileMaxConcurrency
+}
+
 func newConfigWithDefaults() Config {
 	var cfg Config
+	cfg.AuthFileMaxConcurrency = cfg.EffectiveAuthFileMaxConcurrency()
 	cfg.Host = "" // Default empty: binds to all interfaces (IPv4 + IPv6)
 	cfg.LoggingToFile = false
 	cfg.RequestLog = false

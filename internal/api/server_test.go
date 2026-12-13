@@ -145,6 +145,17 @@ func TestHealthz(t *testing.T) {
 	})
 }
 
+func TestInteractionsRouteIsRegistered(t *testing.T) {
+	server := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/interactions", strings.NewReader(`{"model":"gemini-2.5-flash","input":"hi"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	server.engine.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d (route must exist behind auth); body=%s", rr.Code, http.StatusUnauthorized, rr.Body.String())
+	}
+}
+
 func TestReadyz(t *testing.T) {
 	server := newTestServer(t)
 

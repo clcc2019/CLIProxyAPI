@@ -169,6 +169,33 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		}
 	}
 
+	appendGeminiKeyChanges(&changes, "gemini", oldCfg.GeminiKey, newCfg.GeminiKey)
+	appendGeminiKeyChanges(&changes, "interactions", oldCfg.InteractionsKey, newCfg.InteractionsKey)
+
+	if len(oldCfg.VertexCompatAPIKey) != len(newCfg.VertexCompatAPIKey) {
+		changes = append(changes, fmt.Sprintf("vertex-api-key count: %d -> %d", len(oldCfg.VertexCompatAPIKey), len(newCfg.VertexCompatAPIKey)))
+	} else {
+		for i := range oldCfg.VertexCompatAPIKey {
+			o := oldCfg.VertexCompatAPIKey[i]
+			n := newCfg.VertexCompatAPIKey[i]
+			if strings.TrimSpace(o.BaseURL) != strings.TrimSpace(n.BaseURL) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].base-url: %s -> %s", i, strings.TrimSpace(o.BaseURL), strings.TrimSpace(n.BaseURL)))
+			}
+			if strings.TrimSpace(o.ProxyURL) != strings.TrimSpace(n.ProxyURL) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].proxy-url: %s -> %s", i, formatProxyURL(o.ProxyURL), formatProxyURL(n.ProxyURL)))
+			}
+			if strings.TrimSpace(o.Prefix) != strings.TrimSpace(n.Prefix) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].prefix: %s -> %s", i, strings.TrimSpace(o.Prefix), strings.TrimSpace(n.Prefix)))
+			}
+			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].api-key: updated", i))
+			}
+			if ComputeVertexCompatModelsHash(o.Models) != ComputeVertexCompatModelsHash(n.Models) {
+				changes = append(changes, fmt.Sprintf("vertex[%d].models: updated (%d -> %d entries)", i, len(o.Models), len(n.Models)))
+			}
+		}
+	}
+
 	// Codex keys (do not print key material)
 	if len(oldCfg.CodexKey) != len(newCfg.CodexKey) {
 		changes = append(changes, fmt.Sprintf("codex-api-key count: %d -> %d", len(oldCfg.CodexKey), len(newCfg.CodexKey)))
@@ -249,6 +276,41 @@ func trimStrings(in []string) []string {
 		out[i] = strings.TrimSpace(in[i])
 	}
 	return out
+}
+
+func appendGeminiKeyChanges(changes *[]string, label string, oldKeys, newKeys []config.GeminiKey) {
+	if len(oldKeys) != len(newKeys) {
+		*changes = append(*changes, fmt.Sprintf("%s-api-key count: %d -> %d", label, len(oldKeys), len(newKeys)))
+		return
+	}
+	for i := range oldKeys {
+		o := oldKeys[i]
+		n := newKeys[i]
+		if strings.TrimSpace(o.BaseURL) != strings.TrimSpace(n.BaseURL) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].base-url: %s -> %s", label, i, strings.TrimSpace(o.BaseURL), strings.TrimSpace(n.BaseURL)))
+		}
+		if strings.TrimSpace(o.ProxyURL) != strings.TrimSpace(n.ProxyURL) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].proxy-url: %s -> %s", label, i, formatProxyURL(o.ProxyURL), formatProxyURL(n.ProxyURL)))
+		}
+		if strings.TrimSpace(o.Prefix) != strings.TrimSpace(n.Prefix) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].prefix: %s -> %s", label, i, strings.TrimSpace(o.Prefix), strings.TrimSpace(n.Prefix)))
+		}
+		if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].api-key: updated", label, i))
+		}
+		if !equalStringMap(o.Headers, n.Headers) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].headers: updated", label, i))
+		}
+		if ComputeGeminiModelsHash(o.Models) != ComputeGeminiModelsHash(n.Models) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].models: updated (%d -> %d entries)", label, i, len(o.Models), len(n.Models)))
+		}
+		if !reflect.DeepEqual(o.ExcludedModels, n.ExcludedModels) {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].excluded-models: updated", label, i))
+		}
+		if o.DisableCooling != n.DisableCooling {
+			*changes = append(*changes, fmt.Sprintf("%s[%d].disable-cooling: %t -> %t", label, i, o.DisableCooling, n.DisableCooling))
+		}
+	}
 }
 
 func appendPayloadConfigChanges(changes []string, oldPayload, newPayload config.PayloadConfig) []string {

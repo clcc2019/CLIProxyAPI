@@ -479,7 +479,6 @@ func (a *CodexAuthenticator) buildAuthRecordWithClientFeatures(authSvc *codex.Co
 	if tokenStorage.IDToken != "" {
 		metadata["id_token"] = tokenStorage.IDToken
 	}
-	clientFeatures.AddToMetadata(metadata)
 
 	fmt.Println("Codex authentication successful")
 	if authBundle.APIKey != "" {
@@ -490,7 +489,6 @@ func (a *CodexAuthenticator) buildAuthRecordWithClientFeatures(authSvc *codex.Co
 	if tokenStorage.AccountID != "" {
 		attrs["account_id"] = tokenStorage.AccountID
 	}
-	clientFeatures.AddToAttributes(attrs)
 
 	record := &coreauth.Auth{
 		ID:         fileName,
@@ -500,6 +498,5 @@ func (a *CodexAuthenticator) buildAuthRecordWithClientFeatures(authSvc *codex.Co
 		Metadata:   metadata,
 		Attributes: attrs,
 	}
-	coreauth.MarkCodexInstallationIDExplicit(record, clientFeatures.InstallationExplicit)
 	return record, nil
 }

@@ -138,6 +138,8 @@ func ApplyPayloadConfigWithRoot(cfg *config.Config, model, protocol, root string
 			out = updated
 		}
 	}
+	// Apply ordered text replacements after all writes and before filtering.
+	out = applyPayloadReplaceRules(cfg, model, protocol, "", root, out, source, requestedModel, nil)
 	// Apply filter rules: remove matching paths from payload.
 	for i := range matchedFilters {
 		rule := &matchedFilters[i]
@@ -173,7 +175,7 @@ func ApplyPayloadConfigWithRequest(cfg *config.Config, model, protocol, fromProt
 	}
 
 	rules := cfg.Payload
-	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Filter) != 0
+	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if hasPayloadRules {
 		model = strings.TrimSpace(model)
 		requestedModel = strings.TrimSpace(requestedModel)
@@ -286,6 +288,8 @@ func ApplyPayloadConfigWithRequest(cfg *config.Config, model, protocol, fromProt
 					}
 				}
 			}
+			// Apply ordered text replacements after all writes and before filtering.
+			out = applyPayloadReplaceRules(cfg, model, protocol, fromProtocol, root, out, original, requestedModel, headers)
 			// Apply filter rules: remove matching paths from payload.
 			for i := range rules.Filter {
 				rule := &rules.Filter[i]
@@ -382,6 +386,7 @@ func payloadRulesConfigured(cfg *config.Config) bool {
 		len(rules.DefaultRaw) > 0 ||
 		len(rules.Override) > 0 ||
 		len(rules.OverrideRaw) > 0 ||
+		len(rules.Replace) > 0 ||
 		len(rules.Filter) > 0
 }
 

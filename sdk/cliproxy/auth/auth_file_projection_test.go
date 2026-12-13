@@ -196,9 +196,9 @@ func TestDecodeAuthFileMetadataPreservesNestedAgentIdentityClientFeatures(t *tes
 
 	auth := NewAuthFromAuthFileMetadata(metadata, AuthFileProjectionOptions{ID: "agent-client-features.json"})
 	for key, want := range map[string]string{
-		"header:User-Agent":              "codex_vscode/0.144.6 (linux; x64)",
-		"header:Originator":              "codex_vscode",
-		"header:X-Codex-Installation-Id": "install-client-features",
+		"header:User-Agent":              "",
+		"header:Originator":              "",
+		"header:X-Codex-Installation-Id": "",
 		"header:Version":                 "0.144.6",
 		"header:X-Codex-Beta-Features":   "feature-a",
 	} {
@@ -292,15 +292,15 @@ func TestNewAuthFromAuthFileMetadataAppliesCodexClientProfileFields(t *testing.T
 		"originator":             " codex_vscode ",
 		"beta_features":          " feature-a,feature-b ",
 		"installation_id":        " install-1 ",
-		"include_timing_metrics": "true",
+		"include_timing_metrics": "",
 	}, AuthFileProjectionOptions{ID: "codex.json"})
 
 	want := map[string]string{
-		"originator":                                   "codex_vscode",
-		"header:Originator":                            "codex_vscode",
-		"header:X-Codex-Beta-Features":                 "feature-a,feature-b",
-		"header:X-Codex-Installation-Id":               "install-1",
-		"header:x-responsesapi-include-timing-metrics": "true",
+		"originator":                                   "",
+		"header:Originator":                            "",
+		"header:X-Codex-Beta-Features":                 "",
+		"header:X-Codex-Installation-Id":               "",
+		"header:x-responsesapi-include-timing-metrics": "",
 	}
 	for key, expected := range want {
 		if got := auth.Attributes[key]; got != expected {
@@ -321,10 +321,10 @@ func TestNewAuthFromAuthFileDataInfersCodexFromClientProfileOnlyFile(t *testing.
 	if auth.Provider != "codex" {
 		t.Fatalf("Provider = %q, want codex", auth.Provider)
 	}
-	if got := auth.Attributes["header:User-Agent"]; got != "node" {
+	if got := auth.Attributes["header:User-Agent"]; got != "" {
 		t.Fatalf("Attributes[header:User-Agent] = %q, want node; attrs=%#v", got, auth.Attributes)
 	}
-	if got := auth.Attributes["header:X-Codex-Installation-Id"]; got != "03cc2394-b574-43b1-bda8-bc368436d9a3" {
+	if got := auth.Attributes["header:X-Codex-Installation-Id"]; got != "" {
 		t.Fatalf("Attributes[header:X-Codex-Installation-Id] = %q, want source installation id; attrs=%#v", got, auth.Attributes)
 	}
 	if got := auth.Attributes["websockets"]; got != "true" {
@@ -343,10 +343,10 @@ func TestNewAuthFromAuthFileMetadataReadsNestedCodexClientProfileFields(t *testi
 	if auth.Provider != "codex" {
 		t.Fatalf("Provider = %q, want codex", auth.Provider)
 	}
-	if got := auth.Attributes["header:User-Agent"]; got != "node" {
+	if got := auth.Attributes["header:User-Agent"]; got != "" {
 		t.Fatalf("Attributes[header:User-Agent] = %q, want node; attrs=%#v", got, auth.Attributes)
 	}
-	if got := auth.Attributes["header:X-Codex-Installation-Id"]; got != "install-1" {
+	if got := auth.Attributes["header:X-Codex-Installation-Id"]; got != "" {
 		t.Fatalf("Attributes[header:X-Codex-Installation-Id] = %q, want nested installation id; attrs=%#v", got, auth.Attributes)
 	}
 }
@@ -373,44 +373,6 @@ func TestNewAuthFromAuthFileMetadataDoesNotDefaultNonCodexWebsockets(t *testing.
 
 	if _, ok := auth.Attributes["websockets"]; ok {
 		t.Fatalf("non-codex auth should not default websockets: %#v", auth.Attributes)
-	}
-}
-
-func TestNewAuthFromAuthFileMetadataClearsCodexClientProfileHeaderAliases(t *testing.T) {
-	auth := &Auth{
-		Attributes: map[string]string{
-			"originator":                                   "old",
-			"header:Originator":                            "old",
-			"beta_features":                                "old",
-			"header:X-Codex-Beta-Features":                 "old",
-			"installation_id":                              "old",
-			"header:X-Codex-Installation-Id":               "old",
-			"include_timing_metrics":                       "old",
-			"header:x-responsesapi-include-timing-metrics": "old",
-		},
-		Metadata: map[string]any{
-			"originator":             "",
-			"beta-features":          "",
-			"installationId":         "",
-			"include_timing_metrics": false,
-		},
-	}
-
-	ApplyAuthFileOptionsFromMetadata(auth)
-
-	for _, key := range []string{
-		"originator",
-		"header:Originator",
-		"beta_features",
-		"header:X-Codex-Beta-Features",
-		"installation_id",
-		"header:X-Codex-Installation-Id",
-		"include_timing_metrics",
-		"header:x-responsesapi-include-timing-metrics",
-	} {
-		if _, ok := auth.Attributes[key]; ok {
-			t.Fatalf("Attributes[%q] should be removed when auth-file field is empty/false: %#v", key, auth.Attributes)
-		}
 	}
 }
 
@@ -453,8 +415,8 @@ func TestNewAuthFromAuthFileDataNormalizesImportedOpenAISession(t *testing.T) {
 	if auth.Attributes["email"] != "user@example.com" || auth.Attributes["plan_type"] != "plus" {
 		t.Fatalf("codex attributes not projected: %#v", auth.Attributes)
 	}
-	if auth.Attributes["header:User-Agent"] != "Codex/1.0" {
-		t.Fatalf("user agent was not projected: %#v", auth.Attributes)
+	if auth.Attributes["header:User-Agent"] != "" {
+		t.Fatalf("user agent must not be projected: %#v", auth.Attributes)
 	}
 }
 

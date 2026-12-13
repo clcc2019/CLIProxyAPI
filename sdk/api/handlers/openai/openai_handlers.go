@@ -421,18 +421,49 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, modelName str
 	if executionSessionID != "" {
 		cliCtx = handlers.WithExecutionSessionID(cliCtx, executionSessionID)
 	}
-	streamResult, errMsg := h.ExecuteStreamResultWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, h.GetAlt(c))
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		cliCancel(handlers.ErrorMessageCause(errMsg))
-		return
-	}
-
+	headersCommitted := false
 	setSSEHeaders := func() {
+		if headersCommitted {
+			return
+		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("Access-Control-Allow-Origin", "*")
+		headersCommitted = true
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	defer stopKeepAlive()
+	streamResult, errMsg, bootstrapped := h.ExecuteStreamResultWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		rawJSON,
+		h.GetAlt(c),
+		keepAliveC,
+		func() bool {
+			setSSEHeaders()
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
+	}
+	if errMsg != nil {
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
+		h.WriteErrorResponse(c, errMsg)
+		cliCancel(handlers.ErrorMessageCause(errMsg))
+		return
 	}
 
 	first, errMsg, err := handlers.AwaitStreamResultFirstChunk(c.Request.Context(), streamResult)
@@ -441,6 +472,11 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, modelName str
 		return
 	}
 	if errMsg != nil {
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(handlers.ErrorMessageCause(errMsg))
 		return
@@ -516,13 +552,39 @@ func (h *OpenAIAPIHandler) handleCompletionsStreamingResponse(c *gin.Context, mo
 	if executionSessionID != "" {
 		cliCtx = handlers.WithExecutionSessionID(cliCtx, executionSessionID)
 	}
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, chatCompletionsJSON, "")
-
+	headersCommitted := false
 	setSSEHeaders := func() {
+		if headersCommitted {
+			return
+		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("Access-Control-Allow-Origin", "*")
+		headersCommitted = true
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	defer stopKeepAlive()
+	dataChan, upstreamHeaders, errChan, bootstrapped := h.ExecuteStreamWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		chatCompletionsJSON,
+		"",
+		keepAliveC,
+		func() bool {
+			setSSEHeaders()
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
 	}
 
 	first, errMsg, err := handlers.AwaitStreamFirstChunk(c.Request.Context(), dataChan, errChan)
@@ -531,6 +593,11 @@ func (h *OpenAIAPIHandler) handleCompletionsStreamingResponse(c *gin.Context, mo
 		return
 	}
 	if errMsg != nil {
+		if headersCommitted {
+			handlers.WriteCommittedStreamError(c, flusher, errMsg)
+			cliCancel(handlers.ErrorMessageCause(errMsg))
+			return
+		}
 		h.WriteErrorResponse(c, errMsg)
 		cliCancel(handlers.ErrorMessageCause(errMsg))
 		return

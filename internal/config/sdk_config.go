@@ -110,6 +110,11 @@ type StreamingConfig struct {
 	// <= 0 disables bootstrap retries. Default is 0.
 	BootstrapRetries int `yaml:"bootstrap-retries,omitempty" json:"bootstrap-retries,omitempty"`
 
+	// SendKeepAliveBeforeFT allows SSE heartbeats while the upstream request is
+	// still bootstrapping, before the first data token arrives. It is active only
+	// when KeepAliveSeconds > 0. Default is false.
+	SendKeepAliveBeforeFT bool `yaml:"send-keepalive-before-ft,omitempty" json:"send-keepalive-before-ft,omitempty"`
+
 	// UpstreamDrainAfterDownstreamCancelMS keeps selected upstream streams alive briefly
 	// after the downstream client disconnects. This lets Codex finish and publish
 	// terminal usage/output events instead of aborting immediately on UI reconnects.

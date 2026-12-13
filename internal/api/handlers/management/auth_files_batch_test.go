@@ -293,7 +293,7 @@ func TestUploadAuthFile_ConvertsSingleSub2APIAgentIdentityExport(t *testing.T) {
 			t.Fatalf("registered metadata[%q] = %#v, want %q", key, got, want)
 		}
 	}
-	if got := auth.Attributes["header:User-Agent"]; got != "codex_vscode/0.144.6 (linux; x64)" {
+	if got := auth.Attributes["header:User-Agent"]; got != "" {
 		t.Fatalf("registered User-Agent = %q; attrs=%#v", got, auth.Attributes)
 	}
 	if got := auth.Attributes["header:Version"]; got != "0.144.6" {

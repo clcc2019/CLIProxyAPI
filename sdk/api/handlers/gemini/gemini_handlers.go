@@ -188,13 +188,44 @@ func (h *GeminiAPIHandler) handleStreamGenerateContent(c *gin.Context, modelName
 	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, alt)
-
+	headersCommitted := false
 	setSSEHeaders := func() {
+		if headersCommitted || alt != "" {
+			return
+		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("Access-Control-Allow-Origin", "*")
+		headersCommitted = true
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.Cfg)
+	if alt != "" {
+		stopKeepAlive()
+		keepAliveC = nil
+		stopKeepAlive = func() {}
+	}
+	defer stopKeepAlive()
+	dataChan, upstreamHeaders, errChan, bootstrapped := h.ExecuteStreamWithPreFTKeepAlive(
+		c,
+		cliCtx,
+		cliCancel,
+		h.HandlerType(),
+		modelName,
+		rawJSON,
+		alt,
+		keepAliveC,
+		func() bool {
+			setSSEHeaders()
+			if !handlers.WriteSSEKeepAlive(c) {
+				return false
+			}
+			flusher.Flush()
+			return true
+		},
+	)
+	if !bootstrapped {
+		return
 	}
 
 	// Peek at the first chunk
@@ -210,6 +241,15 @@ func (h *GeminiAPIHandler) handleStreamGenerateContent(c *gin.Context, modelName
 				continue
 			}
 			// Upstream failed immediately. Return proper error status and JSON.
+			if headersCommitted {
+				handlers.WriteCommittedStreamError(c, flusher, errMsg)
+				if errMsg != nil {
+					cliCancel(errMsg.Error)
+				} else {
+					cliCancel(nil)
+				}
+				return
+			}
 			h.WriteErrorResponse(c, errMsg)
 			if errMsg != nil {
 				cliCancel(errMsg.Error)

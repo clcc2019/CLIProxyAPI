@@ -241,10 +241,10 @@ func responsesSSEDataPayload(frame []byte) ([]byte, bool) {
 			remaining = nil
 		}
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 || !bytes.HasPrefix(line, []byte("data: ")) {
+		if len(line) == 0 || !bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
-		data := line[len("data: "):]
+		data := bytes.TrimSpace(line[len("data:"):])
 		if dataLines == 0 {
 			firstPayload = data
 		} else {
@@ -252,6 +252,7 @@ func responsesSSEDataPayload(frame []byte) ([]byte, bool) {
 				payload = make([]byte, 0, len(firstPayload)+len(data))
 				payload = append(payload, firstPayload...)
 			}
+			payload = append(payload, '\n')
 			payload = append(payload, data...)
 		}
 		dataLines++

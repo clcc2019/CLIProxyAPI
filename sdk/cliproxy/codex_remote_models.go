@@ -335,15 +335,6 @@ func codexRemoteCatalogSourceKey(auth *coreauth.Auth, baseURL, residency string)
 }
 
 func (s *Service) codexRemoteCatalogResidency(auth *coreauth.Auth) string {
-	s.cfgMu.RLock()
-	configured := ""
-	if s.cfg != nil {
-		configured = s.cfg.CodexHeaderDefaults.Residency
-	}
-	s.cfgMu.RUnlock()
-	if residency := misc.ResolveCodexResidency(configured); residency != "" {
-		return residency
-	}
 	if auth == nil {
 		return ""
 	}

@@ -236,6 +236,8 @@ type readyBucket struct {
 
 // readyView holds the selection order and per-view state for built-in strategies.
 type readyView struct {
+	// quotaFree is structural: no credential has a quota snapshot to rank.
+	quotaFree     bool
 	cursor        int
 	flat          []*scheduledAuth
 	weightedState smoothWeightedState
@@ -1363,6 +1365,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry = &scheduledAuth{}
 		m.entries[meta.auth.ID] = entry
 	}
+	previousQuotaAware := authHasSchedulingQuota(entry.auth)
 	previousState := entry.state
 	previousNextRetryAt := entry.nextRetryAt
 	previousPriority := 0
@@ -1387,7 +1390,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry.nextRetryAt = next
 	}
 
-	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority {
+	if ok && previousState == entry.state && previousNextRetryAt.Equal(entry.nextRetryAt) && previousPriority == meta.priority && previousQuotaAware == authHasSchedulingQuota(meta.auth) {
 		return
 	}
 	m.rebuildIndexesLocked()
@@ -1937,7 +1940,14 @@ func buildReadyBucket(entries []*scheduledAuth) *readyBucket {
 }
 
 func buildReadyView(entries []*scheduledAuth) readyView {
-	return readyView{flat: append([]*scheduledAuth(nil), entries...)}
+	view := readyView{flat: append([]*scheduledAuth(nil), entries...), quotaFree: true}
+	for _, entry := range entries {
+		if entry != nil && authHasSchedulingQuota(entry.auth) {
+			view.quotaFree = false
+			break
+		}
+	}
+	return view
 }
 
 // pickFirst returns the first ready entry that satisfies predicate without advancing cursors.
@@ -2120,13 +2130,22 @@ func (v *readyView) pickRoundRobinWithLoad(filter authFilter, load authLoadFunc)
 			continue
 		}
 		entryLoad := loadAuthCount(load, entry.auth.ID)
-		entryQuota := quotaSchedulingScore(entry.auth, now)
+		if found && entryLoad > bestLoad {
+			continue
+		}
+		entryQuota := codexQuotaSchedulingScore{rank: codexQuotaSchedulingUnknown}
+		if !v.quotaFree {
+			entryQuota = quotaSchedulingScore(entry.auth, now)
+		}
 		if !found || entryLoad < bestLoad || (entryLoad == bestLoad && quotaSchedulingScoreBetter(entryQuota, bestQuota)) {
 			picked = entry
 			pickedIndex = index
 			bestLoad = entryLoad
 			bestQuota = entryQuota
 			found = true
+		}
+		if v.quotaFree && bestLoad == 0 {
+			break // No later candidate can beat the first idle credential.
 		}
 	}
 	if picked != nil {
@@ -2171,15 +2190,28 @@ func (v *readyView) pickRoundRobinAtWithLoad(offset int, filter authFilter, load
 			continue
 		}
 		entryLoad := loadAuthCount(load, entry.auth.ID)
-		entryQuota := quotaSchedulingScore(entry.auth, now)
+		if found && entryLoad > bestLoad {
+			continue
+		}
+		entryQuota := codexQuotaSchedulingScore{rank: codexQuotaSchedulingUnknown}
+		if !v.quotaFree {
+			entryQuota = quotaSchedulingScore(entry.auth, now)
+		}
 		if !found || entryLoad < bestLoad || (entryLoad == bestLoad && quotaSchedulingScoreBetter(entryQuota, bestQuota)) {
 			picked = entry
 			bestLoad = entryLoad
 			bestQuota = entryQuota
 			found = true
 		}
+		if v.quotaFree && bestLoad == 0 {
+			break
+		}
 	}
 	return picked
+}
+
+func authHasSchedulingQuota(auth *Auth) bool {
+	return auth != nil && len(auth.RateLimits) > 0 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
 }
 
 // quotaSchedulingScore ranks Codex credentials by how urgently their remaining

@@ -1,12 +1,16 @@
 package auth
 
 import (
+	"encoding/json"
+	"sort"
 	"strings"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 )
+
+const oauthModelAliasesAttributeKey = "model_aliases"
 
 type modelAliasEntry interface {
 	GetName() string
@@ -23,46 +27,6 @@ type oauthModelAliasRule struct {
 	reasoningEffort map[string]string
 }
 
-type globalModelAliasTable map[string]string
-
-func compileGlobalModelAliasTable(aliases []internalconfig.ModelAlias) globalModelAliasTable {
-	if len(aliases) == 0 {
-		return globalModelAliasTable{}
-	}
-	table := make(globalModelAliasTable, len(aliases))
-	for _, entry := range aliases {
-		name := strings.TrimSpace(entry.Name)
-		alias := strings.TrimSpace(entry.Alias)
-		if name == "" || alias == "" || strings.EqualFold(name, alias) {
-			continue
-		}
-		key := strings.ToLower(alias)
-		if _, exists := table[key]; exists {
-			continue
-		}
-		table[key] = name
-	}
-	return table
-}
-
-func (m *Manager) resolveGlobalModelAlias(requestedModel string) (string, bool) {
-	if m == nil || strings.TrimSpace(requestedModel) == "" {
-		return "", false
-	}
-	raw := m.globalModelAlias.Load()
-	table, _ := raw.(globalModelAliasTable)
-	if len(table) == 0 {
-		return "", false
-	}
-	requestResult, candidates := modelAliasLookupCandidates(requestedModel)
-	for _, candidate := range candidates {
-		if resolved := strings.TrimSpace(table[strings.ToLower(strings.TrimSpace(candidate))]); resolved != "" {
-			return preserveResolvedModelSuffix(resolved, requestResult), true
-		}
-	}
-	return "", false
-}
-
 func compileOAuthModelAliasTable(aliases map[string][]internalconfig.OAuthModelAlias) *oauthModelAliasTable {
 	if len(aliases) == 0 {
 		return &oauthModelAliasTable{}
@@ -75,27 +39,7 @@ func compileOAuthModelAliasTable(aliases map[string][]internalconfig.OAuthModelA
 		if channel == "" || len(entries) == 0 {
 			continue
 		}
-		rev := make(map[string]oauthModelAliasRule, len(entries))
-		for _, entry := range entries {
-			name := strings.TrimSpace(entry.Name)
-			alias := strings.TrimSpace(entry.Alias)
-			if name == "" || alias == "" {
-				continue
-			}
-			reasoningEffort := cloneOAuthModelAliasReasoningEffort(entry.ReasoningEffort)
-			if strings.EqualFold(name, alias) && (channel != "codex" || len(reasoningEffort) == 0) {
-				continue
-			}
-			aliasKey := strings.ToLower(alias)
-			if _, exists := rev[aliasKey]; exists {
-				continue
-			}
-			rev[aliasKey] = oauthModelAliasRule{
-				upstreamModel:   name,
-				reasoningEffort: reasoningEffort,
-			}
-		}
-		if len(rev) > 0 {
+		if rev := compileOAuthModelAliasRules(channel, entries); len(rev) > 0 {
 			out.reverse[channel] = rev
 		}
 	}
@@ -103,6 +47,118 @@ func compileOAuthModelAliasTable(aliases map[string][]internalconfig.OAuthModelA
 		out.reverse = nil
 	}
 	return out
+}
+
+func (m *Manager) lookupSharedOAuthModelAliasRule(requestedModel string) (oauthModelAliasRule, thinking.SuffixResult, string, bool) {
+	if m == nil || strings.TrimSpace(requestedModel) == "" {
+		return oauthModelAliasRule{}, thinking.SuffixResult{}, "", false
+	}
+	raw := m.oauthModelAlias.Load()
+	table, _ := raw.(*oauthModelAliasTable)
+	if table == nil || len(table.reverse) == 0 {
+		return oauthModelAliasRule{}, thinking.SuffixResult{}, "", false
+	}
+
+	channels := make([]string, 0, len(table.reverse))
+	for channel := range table.reverse {
+		channels = append(channels, channel)
+	}
+	sort.Strings(channels)
+
+	var (
+		selectedRule     oauthModelAliasRule
+		selectedSuffix   thinking.SuffixResult
+		selectedChannel  string
+		selectedResolved string
+		found            bool
+	)
+	for _, channel := range channels {
+		rule, requestResult, ok := lookupOAuthModelAliasRules(table.reverse[channel], requestedModel)
+		if !ok {
+			continue
+		}
+		resolved := resolveOAuthModelAliasRule(&Auth{Provider: channel}, rule, requestResult)
+		if strings.TrimSpace(resolved) == "" {
+			continue
+		}
+		if found && !strings.EqualFold(strings.TrimSpace(selectedResolved), strings.TrimSpace(resolved)) {
+			return oauthModelAliasRule{}, thinking.SuffixResult{}, "", false
+		}
+		if !found {
+			selectedRule = rule
+			selectedSuffix = requestResult
+			selectedChannel = channel
+			selectedResolved = resolved
+			found = true
+		}
+	}
+	if !found {
+		return oauthModelAliasRule{}, thinking.SuffixResult{}, "", false
+	}
+	return selectedRule, selectedSuffix, selectedChannel, true
+}
+
+func (m *Manager) resolveSharedOAuthModelAlias(requestedModel string) (string, bool) {
+	rule, requestResult, channel, ok := m.lookupSharedOAuthModelAliasRule(requestedModel)
+	if !ok {
+		return "", false
+	}
+	resolved := resolveOAuthModelAliasRule(&Auth{Provider: channel}, rule, requestResult)
+	if strings.TrimSpace(resolved) == "" {
+		return "", false
+	}
+	return resolved, true
+}
+
+func inheritsSharedAuthModelAlias(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if isOpenAICompatAPIKeyAuth(auth) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && isAPIKeyAuth(auth)
+}
+
+func (m *Manager) applySharedAuthModelAlias(auth *Auth, requestedModel string) string {
+	if !inheritsSharedAuthModelAlias(auth) {
+		return requestedModel
+	}
+	if resolved, ok := m.resolveSharedOAuthModelAlias(requestedModel); ok {
+		return resolved
+	}
+	return requestedModel
+}
+
+func compileOAuthModelAliasRules(channel string, entries []internalconfig.OAuthModelAlias) map[string]oauthModelAliasRule {
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	if channel == "" || len(entries) == 0 {
+		return nil
+	}
+	rev := make(map[string]oauthModelAliasRule, len(entries))
+	for _, entry := range entries {
+		name := strings.TrimSpace(entry.Name)
+		alias := strings.TrimSpace(entry.Alias)
+		if name == "" || alias == "" {
+			continue
+		}
+		reasoningEffort := cloneOAuthModelAliasReasoningEffort(entry.ReasoningEffort)
+		if strings.EqualFold(name, alias) && (channel != "codex" || len(reasoningEffort) == 0) {
+			continue
+		}
+		aliasKey := strings.ToLower(alias)
+		if _, exists := rev[aliasKey]; exists {
+			continue
+		}
+		rev[aliasKey] = oauthModelAliasRule{
+			upstreamModel:   name,
+			reasoningEffort: reasoningEffort,
+		}
+	}
+	if len(rev) == 0 {
+		return nil
+	}
+	return rev
 }
 
 func cloneOAuthModelAliasReasoningEffort(efforts map[string]string) map[string]string {
@@ -151,13 +207,161 @@ func (m *Manager) SetOAuthModelAlias(aliases map[string][]internalconfig.OAuthMo
 	m.clearRouteAwareCaches()
 }
 
+// SetOAuthModelAliasesAttribute stores sanitized per-auth model aliases on an
+// auth record. Per-auth aliases take precedence over channel-level aliases.
+func SetOAuthModelAliasesAttribute(auth *Auth, aliases []internalconfig.OAuthModelAlias) {
+	if auth == nil {
+		return
+	}
+	aliases = normalizeOAuthModelAliases(aliases)
+	if len(aliases) == 0 {
+		if auth.Attributes != nil {
+			delete(auth.Attributes, oauthModelAliasesAttributeKey)
+		}
+		return
+	}
+	data, errMarshal := json.Marshal(aliases)
+	if errMarshal != nil {
+		return
+	}
+	if auth.Attributes == nil {
+		auth.Attributes = make(map[string]string)
+	}
+	auth.Attributes[oauthModelAliasesAttributeKey] = string(data)
+}
+
+// OAuthModelAliasesFromAttributes returns per-auth OAuth model aliases stored
+// in the auth attribute bag. Both name and alias are required.
+func OAuthModelAliasesFromAttributes(attributes map[string]string) []internalconfig.OAuthModelAlias {
+	if len(attributes) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(attributes[oauthModelAliasesAttributeKey])
+	if raw == "" {
+		return nil
+	}
+	var aliases []internalconfig.OAuthModelAlias
+	if errUnmarshal := json.Unmarshal([]byte(raw), &aliases); errUnmarshal != nil {
+		return nil
+	}
+	return normalizeOAuthModelAliases(aliases)
+}
+
+func normalizeOAuthModelAliases(aliases []internalconfig.OAuthModelAlias) []internalconfig.OAuthModelAlias {
+	if len(aliases) == 0 {
+		return nil
+	}
+	out := make([]internalconfig.OAuthModelAlias, 0, len(aliases))
+	seen := make(map[string]struct{}, len(aliases))
+	for _, entry := range aliases {
+		entry.Name = strings.TrimSpace(entry.Name)
+		entry.Alias = strings.TrimSpace(entry.Alias)
+		entry.ReasoningEffort = cloneOAuthModelAliasReasoningEffort(entry.ReasoningEffort)
+		if entry.Name == "" || entry.Alias == "" {
+			continue
+		}
+		if strings.EqualFold(entry.Name, entry.Alias) {
+			if len(entry.ReasoningEffort) == 0 {
+				continue
+			}
+			entry.Fork = false
+		}
+		key := strings.ToLower(entry.Alias)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func oauthModelAliasesForAuth(auth *Auth) []internalconfig.OAuthModelAlias {
+	if auth == nil {
+		return nil
+	}
+	if aliases := OAuthModelAliasesFromAttributes(auth.Attributes); len(aliases) > 0 {
+		return aliases
+	}
+	return oauthModelAliasesFromMetadata(auth.Metadata)
+}
+
+func oauthModelAliasesFromMetadata(metadata map[string]any) []internalconfig.OAuthModelAlias {
+	if len(metadata) == 0 {
+		return nil
+	}
+	raw, ok := metadata[oauthModelAliasesAttributeKey]
+	if !ok {
+		raw, ok = metadata["model-aliases"]
+	}
+	if !ok || raw == nil {
+		return nil
+	}
+	return decodeOAuthModelAliases(raw)
+}
+
+type authFileModelAlias struct {
+	Name                     string            `json:"name"`
+	Alias                    string            `json:"alias"`
+	Fork                     bool              `json:"fork"`
+	ReasoningEffort          map[string]string `json:"reasoning_effort"`
+	ReasoningEffortLegacy    map[string]string `json:"reasoning-effort"`
+	ReasoningEffortCamelCase map[string]string `json:"reasoningEffort"`
+}
+
+func decodeOAuthModelAliases(raw any) []internalconfig.OAuthModelAlias {
+	if raw == nil {
+		return nil
+	}
+	data, errMarshal := json.Marshal(raw)
+	if errMarshal != nil {
+		return nil
+	}
+	var decoded []authFileModelAlias
+	if errUnmarshal := json.Unmarshal(data, &decoded); errUnmarshal != nil {
+		return nil
+	}
+	aliases := make([]internalconfig.OAuthModelAlias, 0, len(decoded))
+	for _, entry := range decoded {
+		effort := entry.ReasoningEffort
+		if len(effort) == 0 {
+			effort = entry.ReasoningEffortLegacy
+		}
+		if len(effort) == 0 {
+			effort = entry.ReasoningEffortCamelCase
+		}
+		aliases = append(aliases, internalconfig.OAuthModelAlias{
+			Name:            entry.Name,
+			Alias:           entry.Alias,
+			Fork:            entry.Fork,
+			ReasoningEffort: effort,
+		})
+	}
+	return normalizeOAuthModelAliases(aliases)
+}
+
+func applyOAuthModelAliasesFromMetadata(auth *Auth) {
+	if auth == nil || len(auth.Metadata) == 0 {
+		return
+	}
+	_, canonical := auth.Metadata[oauthModelAliasesAttributeKey]
+	_, legacy := auth.Metadata["model-aliases"]
+	if !canonical && !legacy {
+		return
+	}
+	SetOAuthModelAliasesAttribute(auth, oauthModelAliasesFromMetadata(auth.Metadata))
+}
+
 // applyOAuthModelAlias resolves the upstream model from OAuth model alias.
 // If an alias exists, the returned model is the upstream model.
 func (m *Manager) applyOAuthModelAlias(auth *Auth, requestedModel string) string {
-	if resolved, ok := m.resolveGlobalModelAlias(requestedModel); ok {
-		return resolved
-	}
 	upstreamModel := m.resolveOAuthUpstreamModel(auth, requestedModel)
+	if upstreamModel == "" && isOpenAICompatAPIKeyAuth(auth) {
+		upstreamModel, _ = m.resolveSharedOAuthModelAlias(requestedModel)
+	}
 	if upstreamModel == "" {
 		upstreamModel = resolveBuiltinCodexOAuthModelAlias(auth, requestedModel)
 	}
@@ -290,6 +494,18 @@ func resolveModelAliasFromConfigModels(requestedModel string, models []modelAlia
 // reasoning-effort mapping for a Codex alias instead applies the target effort
 // through request metadata and leaves the upstream model name clean.
 func (m *Manager) resolveOAuthUpstreamModel(auth *Auth, requestedModel string) string {
+	if aliases := oauthModelAliasesForAuth(auth); len(aliases) > 0 {
+		channel := modelAliasChannel(auth)
+		if channel == "" {
+			channel = strings.ToLower(strings.TrimSpace(auth.Provider))
+		}
+		if channel == "" {
+			channel = "auth"
+		}
+		if rule, requestResult, ok := lookupOAuthModelAliasRules(compileOAuthModelAliasRules(channel, aliases), requestedModel); ok {
+			return resolveOAuthModelAliasRule(auth, rule, requestResult)
+		}
+	}
 	return resolveUpstreamModelFromAliasTable(m, auth, requestedModel, modelAliasChannel(auth))
 }
 
@@ -302,17 +518,21 @@ func (m *Manager) lookupOAuthModelAliasRule(auth *Auth, requestedModel, channel 
 		return oauthModelAliasRule{}, thinking.SuffixResult{}, false
 	}
 
-	requestResult, candidates := modelAliasLookupCandidates(requestedModel)
-
 	raw := m.oauthModelAlias.Load()
 	table, _ := raw.(*oauthModelAliasTable)
 	if table == nil || table.reverse == nil {
-		return oauthModelAliasRule{}, requestResult, false
+		return oauthModelAliasRule{}, thinking.SuffixResult{}, false
 	}
 	rev := table.reverse[channel]
 	if rev == nil {
-		return oauthModelAliasRule{}, requestResult, false
+		return oauthModelAliasRule{}, thinking.SuffixResult{}, false
 	}
+
+	return lookupOAuthModelAliasRules(rev, requestedModel)
+}
+
+func lookupOAuthModelAliasRules(rev map[string]oauthModelAliasRule, requestedModel string) (oauthModelAliasRule, thinking.SuffixResult, bool) {
+	requestResult, candidates := modelAliasLookupCandidates(requestedModel)
 
 	for _, candidate := range candidates {
 		key := strings.ToLower(strings.TrimSpace(candidate))
@@ -334,7 +554,10 @@ func resolveUpstreamModelFromAliasTable(m *Manager, auth *Auth, requestedModel, 
 	if !ok {
 		return ""
 	}
+	return resolveOAuthModelAliasRule(auth, rule, requestResult)
+}
 
+func resolveOAuthModelAliasRule(auth *Auth, rule oauthModelAliasRule, requestResult thinking.SuffixResult) string {
 	original := strings.TrimSpace(rule.upstreamModel)
 
 	// If config already has suffix, it takes priority.
@@ -357,21 +580,33 @@ func resolveUpstreamModelFromAliasTable(m *Manager, auth *Auth, requestedModel, 
 }
 
 func (m *Manager) oauthModelAliasReasoningEffort(auth *Auth, requestedModel, sourceEffort string) string {
+	if auth != nil {
+		if aliases := oauthModelAliasesForAuth(auth); len(aliases) > 0 {
+			channel := modelAliasChannel(auth)
+			if channel == "" {
+				channel = strings.ToLower(strings.TrimSpace(auth.Provider))
+			}
+			if channel == "" {
+				channel = "auth"
+			}
+			if rule, _, ok := lookupOAuthModelAliasRules(compileOAuthModelAliasRules(channel, aliases), requestedModel); ok {
+				if thinking.ParseSuffix(rule.upstreamModel).HasSuffix {
+					return ""
+				}
+				return rule.targetReasoningEffort(sourceEffort)
+			}
+		}
+	}
+	if inheritsSharedAuthModelAlias(auth) {
+		if rule, _, _, ok := m.lookupSharedOAuthModelAliasRule(requestedModel); ok && !thinking.ParseSuffix(rule.upstreamModel).HasSuffix {
+			return rule.targetReasoningEffort(sourceEffort)
+		}
+	}
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return ""
 	}
-	// A global alias owns the full rewrite. Do not apply a legacy OAuth
-	// reasoning-effort mapping after the global rule has matched.
-	if _, ok := m.resolveGlobalModelAlias(requestedModel); ok {
-		return ""
-	}
 	rule, _, ok := m.lookupOAuthModelAliasRule(auth, requestedModel, modelAliasChannel(auth))
-	if !ok {
-		return ""
-	}
-	// A suffix configured on the upstream model is the most specific alias
-	// setting and must not be replaced by the rule's effort map.
-	if thinking.ParseSuffix(rule.upstreamModel).HasSuffix {
+	if !ok || thinking.ParseSuffix(rule.upstreamModel).HasSuffix {
 		return ""
 	}
 	return rule.targetReasoningEffort(sourceEffort)
@@ -388,6 +623,13 @@ func (m *Manager) withOAuthModelAliasReasoningEffort(req cliproxyexecutor.Reques
 	}
 	targetEffort := m.oauthModelAliasReasoningEffort(auth, routeModel, sourceEffort)
 	if targetEffort == "" {
+		return req
+	}
+
+	// Non-Codex executors already translate model suffixes into their native
+	// thinking settings. Codex uses metadata to preserve levels such as max.
+	if auth != nil && !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		req.Model = thinking.ParseSuffix(req.Model).ModelName + "(" + targetEffort + ")"
 		return req
 	}
 
@@ -411,6 +653,13 @@ func modelAliasChannel(auth *Auth) string {
 	authKind := ""
 	if auth.Attributes != nil {
 		authKind = strings.ToLower(strings.TrimSpace(auth.Attributes["auth_kind"]))
+		if strings.EqualFold(provider, "openai-compatibility") {
+			if providerKey := strings.ToLower(strings.TrimSpace(auth.Attributes["provider_key"])); providerKey != "" {
+				provider = providerKey
+			} else if compatName := strings.ToLower(strings.TrimSpace(auth.Attributes["compat_name"])); compatName != "" {
+				provider = compatName
+			}
+		}
 	}
 	if authKind == "" {
 		if kind, _ := auth.AccountInfo(); strings.EqualFold(kind, "api_key") {
@@ -420,11 +669,11 @@ func modelAliasChannel(auth *Auth) string {
 	return OAuthModelAliasChannel(provider, authKind)
 }
 
-// OAuthModelAliasChannel returns the OAuth model alias channel name for a given provider
-// and auth kind. Returns empty string if the provider/authKind combination doesn't support
-// OAuth model alias (e.g., API key authentication).
+// OAuthModelAliasChannel returns the model alias channel name for a given provider
+// and auth kind. Built-in API-key channels keep their dedicated per-key aliases;
+// custom provider keys may use their provider identifier as an OAuth-style alias channel.
 //
-// Supported channels: claude, codex, kimi, xai.
+// Built-in channels: claude, codex, kimi, xai.
 func OAuthModelAliasChannel(provider, authKind string) string {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	authKind = strings.ToLower(strings.TrimSpace(authKind))
@@ -445,6 +694,6 @@ func OAuthModelAliasChannel(provider, authKind string) string {
 	case "kimi", "xai":
 		return provider
 	default:
-		return ""
+		return provider
 	}
 }

@@ -47,6 +47,7 @@ VisionCoder is also offering our users a limited-time <a href="https://coder.vis
 
 - OpenAI Chat Completions and Responses API endpoints
 - Claude Messages and token-counting endpoints
+- Gemini `generateContent`/`streamGenerateContent` endpoints and native Gemini Interactions (`POST /v1beta/interactions`) through Gemini API, Vertex AI, or `interactions-api-key` credentials
 - OpenAI Codex support (GPT models) via OAuth, using device-code login by default with a browser-callback fallback
 - Claude Code support via OAuth login
 - Grok Build support via OAuth login

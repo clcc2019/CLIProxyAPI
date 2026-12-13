@@ -111,6 +111,8 @@ func quotaCooldownDisabledForAuth(auth *Auth) bool {
 
 // Result captures execution outcome used to adjust auth state.
 type Result struct {
+	// ExecutionSeq orders upstream dispatches against later cooldowns.
+	ExecutionSeq uint64
 	// AuthID references the auth that produced this result.
 	AuthID string
 	// Provider is copied for convenience when emitting hooks.
@@ -166,6 +168,7 @@ func (NoopHook) OnResult(context.Context, Result) {}
 
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
+	executionSeq                atomic.Uint64
 	store                       Store
 	runtimeStateStore           RuntimeStateStore
 	proxyLeaseStore             ProxyLeaseStore
@@ -179,6 +182,7 @@ type Manager struct {
 	runtimeStates               map[string]AuthRuntimeState
 	scheduler                   *authScheduler
 	authInFlightCounts          sync.Map
+	authFileInFlightCounts      sync.Map
 	homeInFlightPublisherConfig atomic.Pointer[HomeInFlightPublisherConfig]
 	homeDispatchBundle          atomic.Pointer[HomeDispatchBundle]
 	// authExecutionGates serializes admission with failure-state updates for an
@@ -202,11 +206,8 @@ type Manager struct {
 	maxRetryCredentials atomic.Int32
 	maxRetryInterval    atomic.Int64
 
-	// oauthModelAlias stores global OAuth model alias mappings (alias -> upstream name) keyed by channel.
+	// oauthModelAlias stores channel-level OAuth model alias mappings (alias -> upstream name).
 	oauthModelAlias atomic.Value
-
-	// globalModelAlias stores provider-independent alias -> upstream model mappings.
-	globalModelAlias atomic.Value
 
 	// apiKeyModelAlias caches resolved model alias mappings for API-key auths.
 	// Keyed by auth.ID, value is alias(lower) -> upstream model (including suffix).
@@ -301,7 +302,6 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager.openAICompatRuntime.Store(buildOpenAICompatRuntimeSnapshot(nil))
 	manager.apiKeyModelAlias.Store(apiKeyModelAliasTable(nil))
-	manager.globalModelAlias.Store(globalModelAliasTable(nil))
 	manager.persistEnabled.Store(store != nil)
 	manager.scheduler = newAuthScheduler(selector)
 	manager.scheduler.authLoad = manager.authInFlightCount
@@ -309,8 +309,8 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 }
 
 type authInFlightLease struct {
-	manager *Manager
-	authID  string
+	counts  *sync.Map
+	key     string
 	counter *authInFlightCounter
 	state   atomic.Int32
 }
@@ -325,25 +325,31 @@ func (m *Manager) beginAuthInFlight(authID string) *authInFlightLease {
 	if m == nil {
 		return nil
 	}
-	authID = strings.TrimSpace(authID)
-	if authID == "" {
+	return tryBeginInFlight(&m.authInFlightCounts, strings.TrimSpace(authID), 0)
+}
+
+func tryBeginInFlight(counts *sync.Map, key string, limit int64) *authInFlightLease {
+	if key == "" {
 		return nil
 	}
 	for {
-		value, _ := m.authInFlightCounts.LoadOrStore(authID, &authInFlightCounter{})
+		value, _ := counts.LoadOrStore(key, &authInFlightCounter{})
 		counter, ok := value.(*authInFlightCounter)
 		if !ok || counter == nil {
-			m.authInFlightCounts.Delete(authID)
+			counts.CompareAndDelete(key, value)
 			continue
 		}
 		for {
 			count := counter.value.Load()
 			if count < 0 {
-				m.authInFlightCounts.CompareAndDelete(authID, counter)
+				counts.CompareAndDelete(key, counter)
 				break
 			}
+			if limit > 0 && count >= limit {
+				return nil
+			}
 			if counter.value.CompareAndSwap(count, count+1) {
-				return &authInFlightLease{manager: m, authID: authID, counter: counter}
+				return &authInFlightLease{counts: counts, key: key, counter: counter}
 			}
 		}
 	}
@@ -426,9 +432,7 @@ func (l *authInFlightLease) release() {
 		if !l.counter.value.CompareAndSwap(1, -1) {
 			continue
 		}
-		if l.manager != nil && l.authID != "" {
-			l.manager.authInFlightCounts.CompareAndDelete(l.authID, l.counter)
-		}
+		l.counts.CompareAndDelete(l.key, l.counter)
 		return
 	}
 }
@@ -728,7 +732,6 @@ func (m *Manager) SetConfig(cfg *internalconfig.Config) {
 	}
 	openAICompatRuntime := buildOpenAICompatRuntimeSnapshot(cfg)
 	m.runtimeConfig.Store(cfg)
-	m.globalModelAlias.Store(compileGlobalModelAliasTable(cfg.ModelAliases))
 	if publisherCfg, errPublisherCfg := HomeInFlightPublisherConfigFromConfig(cfg.CredentialInFlight); errPublisherCfg == nil {
 		m.ApplyHomeInFlightPublisherConfig(publisherCfg)
 	}

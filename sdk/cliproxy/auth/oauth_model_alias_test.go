@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"testing"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
 )
@@ -471,5 +473,246 @@ func TestApplyOAuthModelAlias_BuiltinCodexGPT56AliasSkipsAPIKey(t *testing.T) {
 	resolvedModel := mgr.applyOAuthModelAlias(auth, "gpt-5.6")
 	if resolvedModel != "gpt-5.6" {
 		t.Fatalf("applyOAuthModelAlias() model = %q, want %q", resolvedModel, "gpt-5.6")
+	}
+}
+
+func TestOAuthModelAliasesAttribute_PrecedesChannelAlias(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(nil, nil, nil)
+	mgr.SetConfig(&internalconfig.Config{})
+	mgr.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"claude": {{Name: "claude-global-upstream", Alias: "claude-public"}},
+	})
+	auth := &Auth{
+		ID:         "per-auth-claude",
+		Provider:   "claude",
+		Attributes: map[string]string{"auth_kind": "oauth"},
+	}
+	SetOAuthModelAliasesAttribute(auth, []internalconfig.OAuthModelAlias{{
+		Name:  "claude-auth-upstream",
+		Alias: "claude-public",
+		Fork:  true,
+	}})
+
+	if got := mgr.applyOAuthModelAlias(auth, "claude-public(high)"); got != "claude-auth-upstream(high)" {
+		t.Fatalf("applyOAuthModelAlias() = %q, want per-auth upstream with preserved suffix", got)
+	}
+	if got := mgr.applyOAuthModelAlias(auth, "claude-channel-only"); got != "claude-channel-only" {
+		t.Fatalf("unmatched model = %q, want unchanged", got)
+	}
+
+	auth.Attributes[oauthModelAliasesAttributeKey] = `[{"name":"claude-channel-only-upstream","alias":"claude-channel-only"}]`
+	if got := mgr.applyOAuthModelAlias(auth, "claude-channel-only"); got != "claude-channel-only-upstream" {
+		t.Fatalf("replaced per-auth alias = %q, want attribute snapshot to be authoritative", got)
+	}
+}
+
+func TestOAuthModelAliasesAttribute_AppliesToOpenAICompatibilityProvider(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(nil, nil, nil)
+	mgr.SetConfig(&internalconfig.Config{})
+	mgr.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"vendor": {{Name: "vendor-global-upstream", Alias: "vendor-public"}},
+	})
+	auth := &Auth{
+		ID:       "compat-auth",
+		Provider: "openai-compatibility",
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"provider_key": "vendor",
+		},
+	}
+	SetOAuthModelAliasesAttribute(auth, []internalconfig.OAuthModelAlias{{
+		Name:  "vendor-auth-upstream",
+		Alias: "vendor-public",
+	}})
+
+	if channel := modelAliasChannel(auth); channel != "vendor" {
+		t.Fatalf("modelAliasChannel() = %q, want vendor", channel)
+	}
+	if got := mgr.applyOAuthModelAlias(auth, "vendor-public"); got != "vendor-auth-upstream" {
+		t.Fatalf("per-auth compatibility alias = %q, want vendor-auth-upstream", got)
+	}
+
+	auth.Attributes = map[string]string{"auth_kind": "api_key", "provider_key": "vendor"}
+	if got := mgr.applyOAuthModelAlias(auth, "vendor-public"); got != "vendor-global-upstream" {
+		t.Fatalf("channel compatibility alias = %q, want vendor-global-upstream", got)
+	}
+}
+
+func TestOAuthModelAliasesAttribute_CodexReasoningEffort(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(nil, nil, nil)
+	mgr.SetConfig(&internalconfig.Config{})
+	auth := &Auth{
+		ID:         "per-auth-codex",
+		Provider:   "codex",
+		Attributes: map[string]string{"auth_kind": "oauth"},
+	}
+	SetOAuthModelAliasesAttribute(auth, []internalconfig.OAuthModelAlias{{
+		Name:            "gpt-5.6-sol",
+		Alias:           "gpt-5.6-sol",
+		ReasoningEffort: map[string]string{"max": "xhigh"},
+	}})
+
+	req := cliproxyexecutor.Request{
+		Model:   "gpt-5.6-sol(max)",
+		Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	got := mgr.withOAuthModelAliasReasoningEffort(req, auth, "gpt-5.6-sol(max)", cliproxyexecutor.Options{})
+	if effort, _ := got.Metadata[cliproxyexecutor.UpstreamReasoningEffortOverrideMetadataKey].(string); effort != "xhigh" {
+		t.Fatalf("per-auth Codex reasoning effort = %q, want xhigh; metadata=%#v", effort, got.Metadata)
+	}
+}
+
+func TestExecutionModelCandidates_PerAuthAliasPrecedesProviderAlias(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewManager(nil, nil, nil)
+	mgr.SetConfig(&internalconfig.Config{
+		OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+			Name: "vendor",
+			Models: []internalconfig.OpenAICompatibilityModel{{
+				Name:  "provider-upstream",
+				Alias: "shared-public",
+			}},
+		}},
+	})
+	auth := &Auth{
+		ID:       "vendor-auth",
+		Provider: "vendor",
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"api_key":      "key",
+			"provider_key": "vendor",
+		},
+	}
+	SetOAuthModelAliasesAttribute(auth, []internalconfig.OAuthModelAlias{{
+		Name:  "auth-upstream",
+		Alias: "shared-public",
+	}})
+
+	got := mgr.executionModelCandidates(auth, "shared-public")
+	if len(got) != 1 || got[0] != "auth-upstream" {
+		t.Fatalf("execution candidates = %#v, want auth alias target without provider remap", got)
+	}
+}
+
+func TestManagerExecute_AuthChannelAliasAppliesToExternalProvider(t *testing.T) {
+	const (
+		routeModel  = "gpt-6.1-sol"
+		upstreamRaw = "gpt-6-luna"
+		provider    = "openai"
+	)
+
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{
+		OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+			Name: provider,
+			Models: []internalconfig.OpenAICompatibilityModel{{
+				Name: routeModel,
+			}},
+		}},
+	})
+	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"codex": {{
+			Name:  upstreamRaw,
+			Alias: routeModel,
+			Fork:  true,
+		}},
+	})
+	executor := &aliasRoutingExecutor{id: provider}
+	manager.RegisterExecutor(executor)
+	auth := &Auth{
+		ID:       "external-openai-auth",
+		Provider: provider,
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"api_key":      "test-key",
+			"provider_key": provider,
+			"base_url":     "https://example.invalid/v1",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register external auth: %v", errRegister)
+	}
+
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: routeModel}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	manager.RefreshSchedulerEntry(auth.ID)
+
+	resp, errExecute := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: routeModel}, cliproxyexecutor.Options{})
+	if errExecute != nil {
+		t.Fatalf("execute error = %v", errExecute)
+	}
+	if got := string(resp.Payload); got != upstreamRaw {
+		t.Fatalf("execute payload = %q, want auth channel alias target %q", got, upstreamRaw)
+	}
+	models := executor.ExecuteModels()
+	if len(models) != 1 || models[0] != upstreamRaw {
+		t.Fatalf("executed models = %#v, want [%s]", models, upstreamRaw)
+	}
+}
+
+func TestResolveSharedOAuthModelAlias_RequiresConsistentTarget(t *testing.T) {
+	t.Parallel()
+
+	manager := NewManager(nil, nil, nil)
+	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"codex":  {{Name: "codex-upstream", Alias: "shared-public"}},
+		"claude": {{Name: "claude-upstream", Alias: "shared-public"}},
+	})
+	if resolved, ok := manager.resolveSharedOAuthModelAlias("shared-public"); ok || resolved != "" {
+		t.Fatalf("conflicting channel aliases resolved to %q, want no shared mapping", resolved)
+	}
+
+	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"codex":  {{Name: "same-upstream", Alias: "shared-public"}},
+		"claude": {{Name: "same-upstream", Alias: "shared-public"}},
+	})
+	if resolved, ok := manager.resolveSharedOAuthModelAlias("shared-public(high)"); !ok || resolved != "same-upstream(high)" {
+		t.Fatalf("consistent channel aliases resolved to %q, ok=%v; want same-upstream(high)", resolved, ok)
+	}
+}
+
+func TestExecutionModelCandidates_APIKeyAliasPrecedesSharedChannelAlias(t *testing.T) {
+	t.Parallel()
+
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{
+		CodexKey: []internalconfig.CodexKey{{
+			APIKey:  "api-key",
+			BaseURL: "https://codex.example/v1",
+			Models: []internalconfig.CodexModel{{
+				Name:  "api-key-upstream",
+				Alias: "shared-public",
+			}},
+		}},
+	})
+	manager.SetOAuthModelAlias(map[string][]internalconfig.OAuthModelAlias{
+		"codex": {{Name: "channel-upstream", Alias: "shared-public"}},
+	})
+	auth := &Auth{
+		ID:       "codex-api-key",
+		Provider: "codex",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"auth_kind": "apikey",
+			"api_key":   "api-key",
+			"base_url":  "https://codex.example/v1",
+		},
+	}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	got := manager.executionModelCandidates(auth, "shared-public")
+	if len(got) != 1 || got[0] != "api-key-upstream" {
+		t.Fatalf("execution candidates = %#v, want explicit API-key alias target", got)
 	}
 }

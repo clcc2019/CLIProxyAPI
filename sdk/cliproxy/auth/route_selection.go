@@ -174,11 +174,13 @@ func (m *Manager) routeAwareSelectionRequiredWithKey(auth *Auth, routeModel, rou
 	prefix := strings.TrimSpace(auth.Prefix)
 	prefixRewrite := prefix != "" && strings.HasPrefix(routeModel, prefix+"/")
 	channel := m.oauthModelAliasChannelForAuth(auth)
-	_, globalAliasConfigured := m.resolveGlobalModelAlias(routeModel)
-	if !prefixRewrite && channel == "" && !globalAliasConfigured {
+	perAuthAliasConfigured := len(oauthModelAliasesForAuth(auth)) > 0
+	_, sharedAliasConfigured := m.resolveSharedOAuthModelAlias(routeModel)
+	sharedAliasConfigured = sharedAliasConfigured && inheritsSharedAuthModelAlias(auth)
+	if !prefixRewrite && channel == "" && !perAuthAliasConfigured && !sharedAliasConfigured {
 		return false
 	}
-	if !prefixRewrite && channel != "" && !m.oauthModelAliasConfigured(channel) && !globalAliasConfigured {
+	if !prefixRewrite && channel != "" && !m.oauthModelAliasConfigured(channel) && !perAuthAliasConfigured && !sharedAliasConfigured {
 		return false
 	}
 	return m.selectionModelKeyForAuth(auth, routeModel) != routeKey
@@ -194,30 +196,7 @@ func (m *Manager) oauthModelAliasConfigured(channel string) bool {
 }
 
 func (m *Manager) oauthModelAliasChannelForAuth(auth *Auth) string {
-	if auth == nil {
-		return ""
-	}
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	switch provider {
-	case "claude", "codex":
-		if auth.Attributes != nil {
-			authKind := strings.ToLower(strings.TrimSpace(auth.Attributes["auth_kind"]))
-			if authKind == "apikey" || authKind == "api_key" {
-				return ""
-			}
-			if authKind != "" {
-				return provider
-			}
-			if apiKey := strings.TrimSpace(auth.Attributes["api_key"]); apiKey != "" {
-				return ""
-			}
-		}
-		return provider
-	case "kimi", "xai":
-		return provider
-	default:
-		return ""
-	}
+	return modelAliasChannel(auth)
 }
 
 func (m *Manager) mixedLegacySelectionRequired(providers []string, routeModel string, tried map[string]struct{}) bool {
@@ -401,6 +380,16 @@ func (m *Manager) pickNextSingleWithSchedulerAffinity(ctx context.Context, affin
 		if auth, executor, okCached, errPick := m.pickCachedSingleWithScheduler(ctx, provider, model, opts, tried, cachedAuthID); errPick != nil || okCached {
 			return auth, executor, errPick
 		}
+		candidates := m.sessionAffinityCandidates([]string{provider})
+		now := time.Now()
+		if affinity.rebindOnNever {
+			forceNewUpstreamSessionForNextCredential(&opts)
+			return nil, nil, affinity.unavailableBoundAuthError(candidates, model, cachedAuthID, now)
+		}
+		if affinity.shouldPreserveBindingWhenUnavailable(candidates, model, cachedAuthID, now) {
+			forceNewUpstreamSessionForNextCredential(&opts)
+			return m.pickNextSingleWithScheduler(ctx, provider, model, opts, tried)
+		}
 		affinity.cache.Invalidate(cacheKey)
 		forceNewUpstreamSessionForNextCredential(&opts)
 	}
@@ -424,6 +413,16 @@ func (m *Manager) pickNextSingleWithSchedulerAffinity(ctx context.Context, affin
 				affinity.cache.Set(cacheKey, auth.ID)
 				return auth, executor, nil
 			}
+			candidates := m.sessionAffinityCandidates([]string{provider})
+			now := time.Now()
+			if affinity.rebindOnNever {
+				forceNewUpstreamSessionForNextCredential(&opts)
+				return nil, nil, affinity.unavailableBoundAuthError(candidates, model, cachedAuthID, now)
+			}
+			if affinity.shouldPreserveBindingWhenUnavailable(candidates, model, cachedAuthID, now) {
+				forceNewUpstreamSessionForNextCredential(&opts)
+				return m.pickNextSingleWithScheduler(ctx, provider, model, opts, tried)
+			}
 			affinity.cache.Invalidate(fallbackKey)
 			forceNewUpstreamSessionForNextCredential(&opts)
 		}
@@ -444,6 +443,33 @@ func (m *Manager) pickNextSingleWithSchedulerAffinity(ctx context.Context, affin
 		affinity.cache.Set(cacheKey, auth.ID)
 	}
 	return auth, executor, nil
+}
+
+func (m *Manager) sessionAffinityCandidates(providers []string) []*Auth {
+	if m == nil {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		provider = strings.ToLower(strings.TrimSpace(provider))
+		if provider != "" {
+			allowed[provider] = struct{}{}
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	candidates := make([]*Auth, 0, len(m.auths))
+	for _, candidate := range m.auths {
+		if candidate == nil {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(executorKeyFromAuth(candidate)))
+		if _, ok := allowed[provider]; !ok {
+			continue
+		}
+		candidates = append(candidates, candidate.CloneForScheduler())
+	}
+	return candidates
 }
 
 func (m *Manager) pickCachedSingleWithScheduler(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, authID string) (*Auth, ProviderExecutor, bool, error) {
@@ -669,6 +695,16 @@ func (m *Manager) pickNextMixedWithSchedulerAffinity(ctx context.Context, affini
 		if auth, executor, provider, okCached, errPick := m.pickCachedMixedWithScheduler(ctx, providers, model, opts, tried, cachedAuthID); errPick != nil || okCached {
 			return auth, executor, provider, errPick
 		}
+		candidates := m.sessionAffinityCandidates(providers)
+		now := time.Now()
+		if affinity.rebindOnNever {
+			forceNewUpstreamSessionForNextCredential(&opts)
+			return nil, nil, "", affinity.unavailableBoundAuthError(candidates, model, cachedAuthID, now)
+		}
+		if affinity.shouldPreserveBindingWhenUnavailable(candidates, model, cachedAuthID, now) {
+			forceNewUpstreamSessionForNextCredential(&opts)
+			return m.pickNextMixedWithScheduler(ctx, providers, model, opts, tried)
+		}
 		affinity.cache.Invalidate(cacheKey)
 		forceNewUpstreamSessionForNextCredential(&opts)
 	}
@@ -691,6 +727,16 @@ func (m *Manager) pickNextMixedWithSchedulerAffinity(ctx context.Context, affini
 				}
 				affinity.cache.Set(cacheKey, auth.ID)
 				return auth, executor, provider, nil
+			}
+			candidates := m.sessionAffinityCandidates(providers)
+			now := time.Now()
+			if affinity.rebindOnNever {
+				forceNewUpstreamSessionForNextCredential(&opts)
+				return nil, nil, "", affinity.unavailableBoundAuthError(candidates, model, cachedAuthID, now)
+			}
+			if affinity.shouldPreserveBindingWhenUnavailable(candidates, model, cachedAuthID, now) {
+				forceNewUpstreamSessionForNextCredential(&opts)
+				return m.pickNextMixedWithScheduler(ctx, providers, model, opts, tried)
 			}
 			affinity.cache.Invalidate(fallbackKey)
 			forceNewUpstreamSessionForNextCredential(&opts)

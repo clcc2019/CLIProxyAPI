@@ -458,3 +458,56 @@ func TestConfigSynthesizer_RejectsWeightAboveMaximum(t *testing.T) {
 		t.Fatal("Synthesize() error = nil, want invalid weight error")
 	}
 }
+
+func TestConfigSynthesizer_GeminiInteractionsAndVertexKeys(t *testing.T) {
+	synth := NewConfigSynthesizer()
+	interactions := true
+	openAPI := true
+	auths, err := synth.Synthesize(&SynthesisContext{
+		Config: &config.Config{
+			GeminiKey: []config.GeminiKey{{
+				APIKey:   "gemini-key",
+				BaseURL:  "https://gemini.example.com",
+				ProxyURL: "http://proxy.local:8080",
+				Prefix:   "google",
+				Headers:  map[string]string{"X-Custom": "value"},
+			}},
+			InteractionsKey: []config.GeminiKey{{
+				APIKey:  "interactions-key",
+				BaseURL: "https://interactions.example.com",
+				Prefix:  "native",
+			}},
+			VertexCompatAPIKey: []config.VertexCompatKey{{
+				APIKey:          "vertex-key",
+				BaseURL:         "https://vertex.example.com",
+				Prefix:          "vertex",
+				Interactions:    &interactions,
+				OpenAPI:         &openAPI,
+				OpenAPILocation: "us-east5",
+			}},
+		},
+		Now:         time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		IDGenerator: NewStableIDGenerator(),
+	})
+	if err != nil {
+		t.Fatalf("Synthesize() error = %v", err)
+	}
+	if len(auths) != 3 {
+		t.Fatalf("auth count = %d, want 3", len(auths))
+	}
+	byProvider := make(map[string]*coreauth.Auth, len(auths))
+	for _, auth := range auths {
+		byProvider[auth.Provider] = auth
+	}
+	if got := byProvider["gemini"]; got == nil || got.Attributes["api_key"] != "gemini-key" || got.Prefix != "google" || got.ProxyURL != "http://proxy.local:8080" || got.Attributes["header:X-Custom"] != "value" {
+		t.Fatalf("gemini auth = %#v", got)
+	}
+	if got := byProvider["gemini-interactions"]; got == nil || got.Label != "interactions-apikey" || got.Attributes["api_key"] != "interactions-key" || got.Prefix != "native" {
+		t.Fatalf("interactions auth = %#v", got)
+	}
+	if got := byProvider["vertex"]; got == nil || got.Label != "vertex-apikey" || got.Attributes["api_key"] != "vertex-key" || got.Prefix != "vertex" {
+		t.Fatalf("vertex auth = %#v", got)
+	} else if got.Attributes["interactions"] != "true" || got.Attributes["openapi"] != "true" || got.Attributes["openapi_location"] != "us-east5" {
+		t.Fatalf("vertex flags = %#v", got.Attributes)
+	}
+}

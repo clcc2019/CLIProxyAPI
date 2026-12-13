@@ -124,8 +124,14 @@ func TestRegisterModelsForAuthCodexFreePlanUsesFreeCatalog(t *testing.T) {
 	if _, ok := got["gpt-6-astra"]; ok {
 		t.Fatalf("free Codex auth exposed paid model: %v", got)
 	}
-	if _, ok := got["gpt-5.5"]; !ok {
-		t.Fatalf("free Codex auth omitted free model: %v", got)
+	if _, ok := got["gpt-6.3-astra"]; ok {
+		t.Fatalf("free Codex auth exposed paid model gpt-6.3-astra: %v", got)
+	}
+	if _, ok := got["gpt-6.1-terra"]; ok {
+		t.Fatalf("free Codex auth exposed retired gpt-6.1-terra model: %v", got)
+	}
+	if _, ok := got["gpt-5.5"]; ok {
+		t.Fatalf("free Codex auth exposed retired gpt-5.5 model: %v", got)
 	}
 }
 
@@ -178,6 +184,9 @@ func TestRegisterModelsForAuthCodexOAuthKeepsPlanModelsAndAddsCatalogSupplements
 	}
 	if _, ok := got["gpt-6.1-sol"]; !ok {
 		t.Fatalf("plus plan fixed model catalog omitted gpt-6.1-sol: %v", got)
+	}
+	if _, ok := got["gpt-6.3-astra"]; !ok {
+		t.Fatalf("plus plan fixed model catalog omitted gpt-6.3-astra: %v", got)
 	}
 	if _, ok := got["gpt-5.6-sol"]; !ok {
 		t.Fatalf("plus plan model missing from OAuth registration: %v", got)

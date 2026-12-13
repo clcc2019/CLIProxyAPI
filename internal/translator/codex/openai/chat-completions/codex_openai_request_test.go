@@ -1038,3 +1038,118 @@ func TestToolsDefinitionTranslated(t *testing.T) {
 		t.Errorf("tool 'search' not found in output tools: %s", gjson.Get(result, "tools").Raw)
 	}
 }
+
+func TestToolResultSurvivesInterveningUserMessage(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"user","content":"Call lookup_status."},
+			{"role":"assistant","tool_calls":[{"id":"call_demo","type":"function","function":{"name":"lookup_status","arguments":"{}"}}]},
+			{"role":"user","content":"When it finishes, report the status."},
+			{"role":"tool","tool_call_id":"call_demo","content":"READY"}
+		]
+	}`)
+
+	out := ConvertOpenAIRequestToCodex("gpt-6.1-sol", input, true)
+	items := gjson.GetBytes(out, "input").Array()
+	if len(items) != 4 {
+		t.Fatalf("input item count = %d, want 4: %s", len(items), gjson.GetBytes(out, "input").Raw)
+	}
+	if got := items[3].Get("type").String(); got != "function_call_output" {
+		t.Fatalf("item 3 type = %q, want function_call_output: %s", got, items[3].Raw)
+	}
+	if got := items[3].Get("call_id").String(); got != "call_demo" {
+		t.Fatalf("item 3 call_id = %q, want call_demo", got)
+	}
+	if got := items[3].Get("output").String(); got != "READY" {
+		t.Fatalf("item 3 output = %q, want READY", got)
+	}
+}
+
+func TestToolResultsMatchAcrossInterleavedBatches(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"user","content":"Start first tool."},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_batch_1","type":"function","function":{"name":"lookup_a","arguments":"{}"}}]},
+			{"role":"user","content":"Also start second tool while waiting."},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_batch_2","type":"custom","custom":{"name":"apply_patch","input":"patch"}}]},
+			{"role":"user","content":"Report both results."},
+			{"role":"tool","tool_call_id":"call_batch_1","content":"result_1"},
+			{"role":"tool","tool_call_id":"call_batch_2","content":"result_2"}
+		]
+	}`)
+
+	out := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+	items := gjson.GetBytes(out, "input").Array()
+	if len(items) != 7 {
+		t.Fatalf("input item count = %d, want 7: %s", len(items), gjson.GetBytes(out, "input").Raw)
+	}
+	if got := items[5].Get("type").String(); got != "function_call_output" {
+		t.Fatalf("item 5 type = %q, want function_call_output", got)
+	}
+	if got := items[5].Get("call_id").String(); got != "call_batch_1" {
+		t.Fatalf("item 5 call_id = %q, want call_batch_1", got)
+	}
+	if got := items[6].Get("type").String(); got != "custom_tool_call_output" {
+		t.Fatalf("item 6 type = %q, want custom_tool_call_output", got)
+	}
+	if got := items[6].Get("call_id").String(); got != "call_batch_2" {
+		t.Fatalf("item 6 call_id = %q, want call_batch_2", got)
+	}
+}
+
+func TestIDLessToolOutputMatchesOnlyImmediateSingleCallBatch(t *testing.T) {
+	t.Run("immediate batch", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+				{"role":"tool","content":"ok"}
+			]
+		}`)
+		out := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		items := gjson.GetBytes(out, "input").Array()
+		if len(items) != 2 {
+			t.Fatalf("input item count = %d, want 2: %s", len(items), gjson.GetBytes(out, "input").Raw)
+		}
+		if got := items[0].Get("call_id").String(); got != "call_missing_0_0" {
+			t.Fatalf("synthesized call_id = %q, want call_missing_0_0", got)
+		}
+		if got := items[1].Get("call_id").String(); got != "call_missing_0_0" {
+			t.Fatalf("output call_id = %q, want call_missing_0_0", got)
+		}
+	})
+
+	t.Run("after intervening message", func(t *testing.T) {
+		input := []byte(`{
+			"messages": [
+				{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+				{"role":"user","content":"Intervening message."},
+				{"role":"tool","content":"late"}
+			]
+		}`)
+		out := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+		for _, item := range gjson.GetBytes(out, "input").Array() {
+			if item.Get("type").String() == "function_call_output" {
+				t.Fatalf("ID-less output matched across an intervening message: %s", item.Raw)
+			}
+		}
+	})
+}
+
+func TestReusedAmbiguousToolCallIDDoesNotAttachOutput(t *testing.T) {
+	input := []byte(`{
+		"messages": [
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_dup","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+			{"role":"user","content":"Also run another tool."},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_dup","type":"custom","custom":{"name":"apply_patch","input":"patch"}}]},
+			{"role":"tool","tool_call_id":"call_dup","content":"ambiguous"}
+		]
+	}`)
+
+	out := ConvertOpenAIRequestToCodex("gpt-5.6-sol", input, true)
+	for _, item := range gjson.GetBytes(out, "input").Array() {
+		switch item.Get("type").String() {
+		case "function_call_output", "custom_tool_call_output", "tool_search_output":
+			t.Fatalf("ambiguous tool output was attached: %s", item.Raw)
+		}
+	}
+}

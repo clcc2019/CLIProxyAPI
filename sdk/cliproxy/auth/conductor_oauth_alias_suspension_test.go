@@ -129,6 +129,85 @@ func TestManagerExecute_OAuthAliasBypassesBlockedRouteModel(t *testing.T) {
 	}
 }
 
+func TestManagerExecute_AuthAliasesApplyAcrossMixedAIProviderChain(t *testing.T) {
+	const routeModel = "shared-public-model"
+
+	manager := NewManager(nil, nil, nil)
+	codexExecutor := &aliasRoutingExecutor{id: "codex"}
+	vendorExecutor := &aliasRoutingExecutor{id: "vendor"}
+	manager.RegisterExecutor(codexExecutor)
+	manager.RegisterExecutor(vendorExecutor)
+
+	codexAuth := &Auth{
+		ID:       "codex-auth",
+		Provider: "codex",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"auth_kind": "oauth",
+		},
+	}
+	SetOAuthModelAliasesAttribute(codexAuth, []internalconfig.OAuthModelAlias{{
+		Name:  "codex-upstream-model",
+		Alias: routeModel,
+	}})
+	vendorAuth := &Auth{
+		ID:       "vendor-auth",
+		Provider: "vendor",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"provider_key": "vendor",
+			"compat_name":  "vendor",
+		},
+	}
+	SetOAuthModelAliasesAttribute(vendorAuth, []internalconfig.OAuthModelAlias{{
+		Name:  "vendor-upstream-model",
+		Alias: routeModel,
+	}})
+	for _, auth := range []*Auth{codexAuth, vendorAuth} {
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("register auth %s: %v", auth.ID, errRegister)
+		}
+	}
+
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(codexAuth.ID, codexAuth.Provider, []*registry.ModelInfo{{ID: routeModel}})
+	reg.RegisterClient(vendorAuth.ID, vendorAuth.Provider, []*registry.ModelInfo{{ID: routeModel}})
+	t.Cleanup(func() {
+		reg.UnregisterClient(codexAuth.ID)
+		reg.UnregisterClient(vendorAuth.ID)
+	})
+	manager.RefreshSchedulerEntry(codexAuth.ID)
+	manager.RefreshSchedulerEntry(vendorAuth.ID)
+
+	tests := []struct {
+		name      string
+		authID    string
+		wantModel string
+		executor  *aliasRoutingExecutor
+	}{
+		{name: "oauth auth", authID: codexAuth.ID, wantModel: "codex-upstream-model", executor: codexExecutor},
+		{name: "ai provider auth", authID: vendorAuth.ID, wantModel: "vendor-upstream-model", executor: vendorExecutor},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, errExecute := manager.Execute(context.Background(), []string{"codex", "vendor"}, cliproxyexecutor.Request{Model: routeModel}, cliproxyexecutor.Options{
+				Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: tt.authID},
+			})
+			if errExecute != nil {
+				t.Fatalf("execute error = %v", errExecute)
+			}
+			if got := string(resp.Payload); got != tt.wantModel {
+				t.Fatalf("execute payload = %q, want %q", got, tt.wantModel)
+			}
+			models := tt.executor.ExecuteModels()
+			if len(models) != 1 || models[0] != tt.wantModel {
+				t.Fatalf("executed models = %#v, want [%s]", models, tt.wantModel)
+			}
+		})
+	}
+}
+
 func TestManagerExecute_DisableModelAliasMetadata(t *testing.T) {
 	const provider = "claude"
 	const routeModel = "claude-opus-4-6"

@@ -71,6 +71,10 @@ func codexTokenizerKey(model string) string {
 	switch {
 	case sanitized == "":
 		return "cl100k_base"
+	case strings.EqualFold(sanitized, "gpt-6"),
+		hasCodexTokenizerModelPrefix(sanitized, "gpt-6."),
+		hasCodexTokenizerModelPrefix(sanitized, "gpt-6-"):
+		return "gpt-6"
 	case hasCodexTokenizerModelPrefix(sanitized, "gpt-5"):
 		return "gpt-5"
 	case hasCodexTokenizerModelPrefix(sanitized, "gpt-4.1"):
@@ -95,6 +99,9 @@ func hasCodexTokenizerModelPrefix(model, prefix string) bool {
 
 func loadCodexTokenizer(key string) (tokenizer.Codec, error) {
 	switch key {
+	case "gpt-6":
+		// GPT-6 has no public tokenizer yet; o200k_base is the closest estimate.
+		return tokenizer.Get(tokenizer.O200kBase)
 	case "gpt-5":
 		return tokenizer.ForModel(tokenizer.GPT5)
 	case "gpt-4.1":

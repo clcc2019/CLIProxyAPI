@@ -543,6 +543,75 @@ func TestPatchAuthFileFields_OAuthPriorityAndProxyPersistAndReturn(t *testing.T)
 	}
 }
 
+func TestPatchAuthFileFields_PersistsPerAuthModelAliases(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+
+	authDir := t.TempDir()
+	filePath := filepath.Join(authDir, "codex.json")
+	if err := os.WriteFile(filePath, []byte(`{"type":"codex","email":"user@example.com"}`), 0o600); err != nil {
+		t.Fatalf("write auth file: %v", err)
+	}
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	record := &coreauth.Auth{
+		ID:       "codex.json",
+		FileName: "codex.json",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"path":      filePath,
+			"auth_kind": "oauth",
+		},
+		Metadata: map[string]any{"type": "codex", "email": "user@example.com"},
+	}
+	if _, errRegister := manager.Register(context.Background(), record); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	body := `{
+  "name": "codex.json",
+  "model_aliases": [
+    {"name":"gpt-5.6-sol","alias":"gpt-5.6","fork":true},
+    {"name":"gpt-5.6-sol","alias":"gpt-5.6(max)","reasoning_effort":{"max":"xhigh"}}
+  ]
+}`
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	ctx.Request = req
+	h.PatchAuthFileFields(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	updated, ok := manager.GetByID(record.ID)
+	if !ok || updated == nil {
+		t.Fatal("patched auth not found")
+	}
+	aliases := coreauth.OAuthModelAliasesFromAttributes(updated.Attributes)
+	if len(aliases) != 2 || aliases[0].Alias != "gpt-5.6" || !aliases[0].Fork {
+		t.Fatalf("runtime aliases = %#v", aliases)
+	}
+	if aliases[1].ReasoningEffort["max"] != "xhigh" {
+		t.Fatalf("runtime reasoning effort = %#v, want xhigh", aliases[1].ReasoningEffort)
+	}
+
+	data, errRead := os.ReadFile(filePath)
+	if errRead != nil {
+		t.Fatalf("read patched auth file: %v", errRead)
+	}
+	var document map[string]any
+	if errUnmarshal := json.Unmarshal(data, &document); errUnmarshal != nil {
+		t.Fatalf("decode patched auth file: %v", errUnmarshal)
+	}
+	persisted, ok := document["model_aliases"].([]any)
+	if !ok || len(persisted) != 2 {
+		t.Fatalf("persisted model_aliases = %#v, want 2 entries", document["model_aliases"])
+	}
+}
+
 func TestParseOptionalJSONIntField_AcceptsZeroString(t *testing.T) {
 	present, set, value, err := parseOptionalJSONIntField(json.RawMessage(`"0"`))
 	if err != nil {

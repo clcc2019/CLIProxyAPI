@@ -54,6 +54,10 @@ type Config struct {
 	// AuthDir is the directory where authentication token files are stored.
 	AuthDir string `yaml:"auth-dir" json:"-"`
 
+	// AuthFileMaxConcurrency limits simultaneous requests per authentication file.
+	// A non-positive value uses the default of one.
+	AuthFileMaxConcurrency int `yaml:"auth-file-max-concurrency" json:"auth-file-max-concurrency"`
+
 	// Debug enables or disables debug-level logging and other debug features.
 	Debug bool `yaml:"debug" json:"debug"`
 
@@ -128,6 +132,9 @@ type Config struct {
 	// GeminiKey defines Gemini API key configurations with optional routing overrides.
 	GeminiKey []GeminiKey `yaml:"gemini-api-key" json:"gemini-api-key"`
 
+	// InteractionsKey defines native Google Interactions API key configurations.
+	InteractionsKey []GeminiKey `yaml:"interactions-api-key" json:"interactions-api-key"`
+
 	// EnableRequestCompression opts into zstd compression for Codex JSON requests.
 	// A nil value uses the built-in default, which is disabled.
 	EnableRequestCompression *bool `yaml:"enable-request-compression,omitempty" json:"enable-request-compression,omitempty"`
@@ -139,7 +146,7 @@ type Config struct {
 	Codex CodexConfig `yaml:"codex" json:"codex"`
 
 	// CodexHeaderDefaults configures default headers for Codex requests.
-	// The configured UserAgent takes precedence over generated or credential-provided defaults.
+	// OAuth defaults are used only when the outgoing request has no explicit value.
 	CodexHeaderDefaults CodexHeaderDefaults `yaml:"codex-header-defaults" json:"codex-header-defaults"`
 
 	// ClaudeKey defines a list of Claude API key configurations as specified in the YAML configuration file.
@@ -158,17 +165,12 @@ type Config struct {
 	// OAuthExcludedModels defines per-provider global model exclusions applied to OAuth/file-backed auth entries.
 	OAuthExcludedModels map[string][]string `yaml:"oauth-excluded-models,omitempty" json:"oauth-excluded-models,omitempty"`
 
-	// OAuthModelAlias defines global model name aliases for OAuth/file-backed auth channels.
-	// These aliases affect both model listing and model routing for supported channels:
-	// claude, codex, kimi, and xai.
-	//
-	// NOTE: This does not apply to existing per-credential model alias features under:
-	// codex-api-key, claude-api-key, and openai-compatibility.
+	// OAuthModelAlias defines model name aliases by auth/provider channel.
+	// These aliases affect both model listing and model routing. Built-in channels are
+	// claude, codex, kimi, and xai; custom provider identifiers may also be used.
+	// Built-in API-key entries keep their dedicated per-key model mappings.
+	// Per-auth model_aliases in auth files take precedence for the selected credential.
 	OAuthModelAlias map[string][]OAuthModelAlias `yaml:"oauth-model-alias,omitempty" json:"oauth-model-alias,omitempty"`
-
-	// ModelAliases defines global client-visible model aliases and their upstream replacements.
-	// Global aliases apply to every provider and take precedence over provider-specific aliases.
-	ModelAliases []ModelAlias `yaml:"model-aliases,omitempty" json:"model-aliases,omitempty"`
 
 	// Payload defines default and override rules for provider payload parameters.
 	Payload PayloadConfig `yaml:"payload" json:"payload"`
@@ -191,28 +193,10 @@ type ClaudeHeaderDefaults struct {
 	StabilizeDeviceProfile *bool  `yaml:"stabilize-device-profile,omitempty" json:"stabilize-device-profile,omitempty"`
 }
 
-// CodexHeaderDefaults configures default header values injected into Codex
-// requests. UserAgent applies to both auth-file and codex-api-key HTTP/websocket
-// requests and overrides generated or credential-provided defaults when set.
-// BetaFeatures applies to both auth-file and codex-api-key Codex HTTP/websocket
-// requests when configured. IncludeTimingMetrics mirrors the official runtime
-// metrics feature by sending x-responsesapi-include-timing-metrics on websocket
-// handshakes only when explicitly enabled.
+// CodexHeaderDefaults supplies OAuth request fallbacks, as in the community executor.
 type CodexHeaderDefaults struct {
-	UserAgent            string `yaml:"user-agent" json:"user-agent"`
-	BetaFeatures         string `yaml:"beta-features" json:"beta-features"`
-	InstallationID       string `yaml:"installation-id,omitempty" json:"installation-id,omitempty"`
-	IncludeTimingMetrics *bool  `yaml:"include-timing-metrics,omitempty" json:"include-timing-metrics,omitempty"`
-	// Originator overrides the default originator value sent in the
-	// "Originator" header for OAuth/ChatGPT Codex requests. When empty the
-	// proxy falls back to the CODEX_INTERNAL_ORIGINATOR_OVERRIDE environment
-	// variable and finally to the built-in "codex_cli_rs" default. See
-	// codex-rs/core/src/default_client.rs for the upstream behaviour we are
-	// aligning with.
-	Originator string `yaml:"originator,omitempty" json:"originator,omitempty"`
-	// Residency overrides the value sent in the upstream
-	// "x-openai-internal-codex-residency" header. Empty means "do not send".
-	Residency string `yaml:"residency,omitempty" json:"residency,omitempty"`
+	UserAgent    string `yaml:"user-agent" json:"user-agent"`
+	BetaFeatures string `yaml:"beta-features" json:"beta-features"`
 }
 
 // CodexConfig configures provider-wide Codex request behavior.
@@ -338,6 +322,13 @@ type RoutingConfig struct {
 	// subagent requests when no exact LCP/session match exists.
 	SessionAffinitySubagents *bool `yaml:"session-affinity-subagents,omitempty" json:"session-affinity-subagents,omitempty"`
 
+	// SessionAffinityRebindOn controls which failures move an established session
+	// binding: any (default), quota, or never. In quota mode, transient 408/5xx
+	// failures fail over for the current request without moving the binding;
+	// quota and auth failures rebind normally. In never mode an unavailable
+	// bound credential is returned as an error instead of selecting another.
+	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
 	// PreviousResponseAffinityTTL specifies how long response-to-auth bindings are retained.
 	// Default: 2h. Accepts duration strings like "30m", "1h", "2h30m".
 	PreviousResponseAffinityTTL string `yaml:"previous-response-affinity-ttl,omitempty" json:"previous-response-affinity-ttl,omitempty"`
@@ -347,12 +338,13 @@ type RoutingConfig struct {
 	PreviousResponseAffinityMaxEntries int `yaml:"previous-response-affinity-max-entries,omitempty" json:"previous-response-affinity-max-entries,omitempty"`
 }
 
-// OAuthModelAlias defines a model ID alias for a specific channel.
+// OAuthModelAlias defines a model ID alias for a specific auth/provider channel.
 // It maps the upstream model name (Name) to the client-visible alias (Alias).
 // When Fork is true, the alias is added as an additional model in listings while
 // keeping the original model ID available. For Codex, Name and Alias may be the
 // same when ReasoningEffort is non-empty; that form keeps the model ID unchanged
-// and only rewrites the requested reasoning effort.
+// and only rewrites the requested reasoning effort. The same shape is stored in
+// auth files as model_aliases for credential-specific routing.
 type OAuthModelAlias struct {
 	Name  string `yaml:"name" json:"name"`
 	Alias string `yaml:"alias" json:"alias"`
@@ -362,14 +354,6 @@ type OAuthModelAlias struct {
 	// upstream. It is currently applied to Codex OAuth aliases. The special
 	// "default" key applies when the client does not specify an effort.
 	ReasoningEffort map[string]string `yaml:"reasoning-effort,omitempty" json:"reasoning_effort,omitempty"`
-}
-
-// ModelAlias maps a client-requested alias to the upstream model name for every provider.
-// When Fork is true, the alias is added to model listings while keeping the original model ID.
-type ModelAlias struct {
-	Name  string `yaml:"name" json:"name"`
-	Alias string `yaml:"alias" json:"alias"`
-	Fork  bool   `yaml:"fork,omitempty" json:"fork,omitempty"`
 }
 
 // PayloadConfig defines default and override parameter rules applied to provider payloads.
@@ -382,6 +366,8 @@ type PayloadConfig struct {
 	Override []PayloadRule `yaml:"override" json:"override"`
 	// OverrideRaw defines rules that always set raw JSON values, overwriting any existing values.
 	OverrideRaw []PayloadRule `yaml:"override-raw" json:"override-raw"`
+	// Replace defines ordered literal or RE2 replacements in existing text.
+	Replace []PayloadReplaceRule `yaml:"replace" json:"replace"`
 	// Filter defines rules that remove parameters from the payload by JSON path.
 	Filter []PayloadFilterRule `yaml:"filter" json:"filter"`
 }
@@ -470,6 +456,9 @@ type ClaudeKey struct {
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
 
+	// ConnectionPool opts this credential into an isolated upstream transport pool.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
 	// Models defines upstream model names and aliases for request routing.
 	Models []ClaudeModel `yaml:"models" json:"models"`
 
@@ -539,6 +528,9 @@ type CodexKey struct {
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
+
+	// ConnectionPool opts this credential into an isolated upstream transport pool.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
 	// Models defines upstream model names and aliases for request routing.
 	Models []CodexModel `yaml:"models" json:"models"`
@@ -633,6 +625,9 @@ type OpenAICompatibility struct {
 
 	// RequestScopedErrors configures custom handling rules for matching upstream errors.
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
+	// ConnectionPool is the provider-level default for API-key connection reuse.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional
@@ -648,6 +643,9 @@ type OpenAICompatibilityAPIKey struct {
 
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
+
+	// ConnectionPool overrides the provider-level connection-pool settings.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
 
 	// Models defines upstream model names and aliases for this API key. An empty
 	// value inherits the containing provider's Models.
@@ -807,6 +805,7 @@ func SaveConfigPreserveComments(configFile string, cfg *Config) error {
 	removeLegacyOpenAICompatAPIKeys(original.Content[0])
 	removeLegacyAmpKeys(original.Content[0])
 	removeLegacyGenerativeLanguageKeys(original.Content[0])
+	removeMapKey(original.Content[0], "model-aliases")
 
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-excluded-models")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-model-alias")

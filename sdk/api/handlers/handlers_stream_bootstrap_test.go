@@ -726,7 +726,7 @@ func TestExecuteStreamWithAuthManager_RetriesBeforeFirstByte(t *testing.T) {
 	}
 }
 
-func TestExecuteStreamWithAuthManager_PrefersUpstreamWebsocketForSSE(t *testing.T) {
+func TestExecuteStreamWithAuthManager_KeepsSSEOnHTTP(t *testing.T) {
 	executor := &transportContextCaptureStreamExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
@@ -771,8 +771,8 @@ func TestExecuteStreamWithAuthManager_PrefersUpstreamWebsocketForSSE(t *testing.
 		t.Fatalf("expected 1 upstream call, got %d", executor.Calls())
 	}
 	preferUpstream, downstreamWS := executor.Capture()
-	if !preferUpstream {
-		t.Fatal("expected upstream websocket preference to be set")
+	if preferUpstream {
+		t.Fatal("SSE must not set an upstream websocket preference")
 	}
 	if downstreamWS {
 		t.Fatal("expected downstream websocket flag to remain false")

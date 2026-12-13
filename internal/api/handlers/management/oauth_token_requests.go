@@ -67,9 +67,6 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	if store == nil {
 		return "", fmt.Errorf("token store unavailable")
 	}
-	if err := coreauth.ReuseCodexInstallationID(ctx, store, record); err != nil {
-		return "", err
-	}
 	if hook := h.postAuthHookSnapshot(); hook != nil {
 		if err := hook(ctx, record); err != nil {
 			return "", fmt.Errorf("post-auth hook failed: %w", err)
@@ -471,11 +468,6 @@ func (h *Handler) requestCodexBrowserToken(c *gin.Context) {
 	RegisterOAuthSession(state, "codex")
 
 	isWebUI := isWebUIRequest(c)
-	requestUserAgent := codexLoginRequestUserAgent(c)
-	if requestUserAgent != "" {
-		clientFeatures.UserAgent = requestUserAgent
-		clientFeatures.UserAgentExplicit = true
-	}
 	var forwarder *callbackForwarder
 	if isWebUI {
 		targetURL, errTarget := h.managementCallbackURL("/codex/callback")
@@ -562,9 +554,7 @@ func (h *Handler) requestCodexBrowserToken(c *gin.Context) {
 		if planType != "" {
 			record.Metadata["plan_type"] = planType
 		}
-		clientFeatures.AddToMetadata(record.Metadata)
 		record.Attributes = map[string]string{}
-		clientFeatures.AddToAttributes(record.Attributes)
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
 			SetOAuthSessionError(state, "Failed to save authentication tokens")

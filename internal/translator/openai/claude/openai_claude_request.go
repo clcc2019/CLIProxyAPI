@@ -6,10 +6,12 @@
 package claude
 
 import (
+	"encoding/base64"
 	"strings"
 
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -140,6 +142,7 @@ func ConvertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 				var reasoningParts []string // Accumulate thinking text for reasoning_content
 				var toolCalls []interface{}
 				toolResults := make([][]byte, 0) // Collect tool_result messages to emit after the main message
+				var relayedToolMedia [][]byte
 
 				contentResult.ForEach(func(_, part gjson.Result) bool {
 					partType := part.Get("type").String()
@@ -162,7 +165,7 @@ func ConvertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 					case "redacted_thinking":
 						// Explicitly ignore redacted_thinking - never map to reasoning_content (AC2)
 
-					case "text", "image":
+					case "text", "image", "document", "container_upload":
 						if contentItem, ok := convertClaudeContentPart(part); ok {
 							contentItems = append(contentItems, []byte(contentItem))
 						}
@@ -188,13 +191,14 @@ func ConvertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 						// Collect tool_result to emit after the main message (ensures tool results follow tool_calls)
 						toolResultJSON := []byte(`{"role":"tool","tool_call_id":"","content":""}`)
 						toolResultJSON, _ = sjson.SetBytes(toolResultJSON, "tool_call_id", part.Get("tool_use_id").String())
-						toolResultContent, toolResultContentRaw := convertClaudeToolResultContent(part.Get("content"))
+						toolResultContent, toolResultContentRaw, media := convertClaudeToolResultContent(part.Get("content"))
 						if toolResultContentRaw {
 							toolResultJSON, _ = sjson.SetRawBytes(toolResultJSON, "content", []byte(toolResultContent))
 						} else {
 							toolResultJSON, _ = sjson.SetBytes(toolResultJSON, "content", toolResultContent)
 						}
 						toolResults = append(toolResults, toolResultJSON)
+						relayedToolMedia = append(relayedToolMedia, media...)
 					}
 					return true
 				})
@@ -215,6 +219,22 @@ func ConvertClaudeRequestToOpenAI(modelName string, inputRawJSON []byte, stream 
 				// then emit the current message's content.
 				for _, toolResultJSON := range toolResults {
 					messagesJSON, _ = sjson.SetRawBytes(messagesJSON, "-1", toolResultJSON)
+				}
+				if len(relayedToolMedia) > 0 {
+					relayItems := make([][]byte, 0, len(relayedToolMedia)+1)
+					notice := []byte(`{"type":"text","text":""}`)
+					notice, _ = sjson.SetBytes(notice, "text", claudeToolResultRelayNotice(relayedToolMedia))
+					relayItems = append(relayItems, notice)
+					relayItems = append(relayItems, relayedToolMedia...)
+					if role == "user" && hasContent {
+						contentItems = append(relayItems, contentItems...)
+					} else {
+						relayMessage := []byte(`{"role":"user","content":[]}`)
+						for _, item := range relayItems {
+							relayMessage, _ = sjson.SetRawBytes(relayMessage, "content.-1", item)
+						}
+						messagesJSON, _ = sjson.SetRawBytes(messagesJSON, "-1", relayMessage)
+					}
 				}
 
 				// For assistant messages: emit a single unified message with content, tool_calls, and reasoning_content
@@ -417,43 +437,65 @@ func convertClaudeContentPart(part gjson.Result) (string, bool) {
 
 		return string(imageContent), true
 
+	case "document", "container_upload":
+		return convertClaudeFilePartToOpenAI(part)
+
 	default:
 		return "", false
 	}
 }
 
-func convertClaudeToolResultContent(content gjson.Result) (string, bool) {
-	if !content.Exists() {
+func convertClaudeFilePartToOpenAI(part gjson.Result) (string, bool) {
+	source := part.Get("source")
+	mimeType := source.Get("media_type").String()
+	if source.Get("type").String() != "base64" {
 		return "", false
+	}
+	rawData := strings.TrimSpace(source.Get("data").String())
+	if rawData == "" {
+		return "", false
+	}
+	decoded, errDecode := base64.StdEncoding.DecodeString(rawData)
+	if errDecode != nil || len(decoded) == 0 {
+		return "", false
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	filename := strings.TrimSpace(part.Get("filename").String())
+	if filename == "" {
+		filename = strings.TrimSpace(part.Get("title").String())
+	}
+	filePart := []byte(`{"type":"file","file":{"filename":"","file_data":""}}`)
+	filePart, _ = sjson.SetBytes(filePart, "file.filename", filename)
+	filePart, _ = sjson.SetBytes(filePart, "file.file_data", "data:"+mimeType+";base64,"+base64.StdEncoding.EncodeToString(decoded))
+	return string(filePart), true
+}
+
+func convertClaudeToolResultContent(content gjson.Result) (string, bool, [][]byte) {
+	if !content.Exists() {
+		return "", false, nil
 	}
 
 	if content.Type == gjson.String {
-		return content.String(), false
+		return content.String(), false, nil
 	}
 
 	if content.IsArray() {
 		var parts []string
-		contentJSON := []byte(`[]`)
-		hasImagePart := false
+		var relayedMedia [][]byte
 		content.ForEach(func(_, item gjson.Result) bool {
 			switch {
 			case item.Type == gjson.String:
-				text := item.String()
-				parts = append(parts, text)
-				textContent := []byte(`{"type":"text","text":""}`)
-				textContent, _ = sjson.SetBytes(textContent, "text", text)
-				contentJSON, _ = sjson.SetRawBytes(contentJSON, "-1", textContent)
+				parts = append(parts, item.String())
 			case item.IsObject() && item.Get("type").String() == "text":
-				text := item.Get("text").String()
-				parts = append(parts, text)
-				textContent := []byte(`{"type":"text","text":""}`)
-				textContent, _ = sjson.SetBytes(textContent, "text", text)
-				contentJSON, _ = sjson.SetRawBytes(contentJSON, "-1", textContent)
+				parts = append(parts, item.Get("text").String())
+			case item.IsObject() && item.Get("type").String() == "document":
+				appendOpenAIToolResultDocument(item, &parts, &relayedMedia)
 			case item.IsObject() && item.Get("type").String() == "image":
 				contentItem, ok := convertClaudeContentPart(item)
 				if ok {
-					contentJSON, _ = sjson.SetRawBytes(contentJSON, "-1", []byte(contentItem))
-					hasImagePart = true
+					relayedMedia = append(relayedMedia, []byte(contentItem))
 				} else {
 					parts = append(parts, item.Raw)
 				}
@@ -465,31 +507,112 @@ func convertClaudeToolResultContent(content gjson.Result) (string, bool) {
 			return true
 		})
 
-		if hasImagePart {
-			return string(contentJSON), true
-		}
-
 		joined := strings.Join(parts, "\n\n")
-		if strings.TrimSpace(joined) != "" {
-			return joined, false
+		if strings.TrimSpace(joined) == "" && len(relayedMedia) > 0 {
+			return claudeToolResultRelayPlaceholder(relayedMedia), false, relayedMedia
 		}
-		return content.Raw, false
+		if strings.TrimSpace(joined) == "" {
+			return content.Raw, false, nil
+		}
+		return joined, false, relayedMedia
 	}
 
 	if content.IsObject() {
-		if content.Get("type").String() == "image" {
+		switch content.Get("type").String() {
+		case "document", "container_upload":
+			var parts []string
+			var relayedMedia [][]byte
+			appendOpenAIToolResultDocument(content, &parts, &relayedMedia)
+			joined := strings.Join(parts, "\n\n")
+			if strings.TrimSpace(joined) == "" && len(relayedMedia) > 0 {
+				return claudeToolResultRelayPlaceholder(relayedMedia), false, relayedMedia
+			}
+			return joined, false, relayedMedia
+		case "image":
 			contentItem, ok := convertClaudeContentPart(content)
 			if ok {
-				contentJSON := []byte(`[]`)
-				contentJSON, _ = sjson.SetRawBytes(contentJSON, "-1", []byte(contentItem))
-				return string(contentJSON), true
+				relayed := [][]byte{[]byte(contentItem)}
+				return claudeToolResultRelayPlaceholder(relayed), false, relayed
 			}
 		}
 		if text := content.Get("text"); text.Exists() && text.Type == gjson.String {
-			return text.String(), false
+			return text.String(), false, nil
 		}
-		return content.Raw, false
+		return content.Raw, true, nil
 	}
 
-	return content.Raw, false
+	return content.Raw, true, nil
+}
+
+const (
+	claudeToolResultImagePlaceholder    = "[Tool returned image content; the images follow in the next user message.]"
+	claudeToolResultDocumentPlaceholder = "[Tool returned document content; the documents follow in the next user message.]"
+	claudeToolResultMediaPlaceholder    = "[Tool returned media content; the attachments follow in the next user message.]"
+	claudeToolResultUnsupportedDocument = "[Unsupported document content]"
+	claudeToolResultImageRelayNotice    = "Images returned by the preceding tool call(s):"
+	claudeToolResultDocumentRelayNotice = "Documents returned by the preceding tool call(s):"
+	claudeToolResultMediaRelayNotice    = "Media returned by the preceding tool call(s):"
+)
+
+func claudeToolResultRelayPlaceholder(items [][]byte) string {
+	hasImage, hasFile := classifyClaudeRelayedToolMedia(items)
+	switch {
+	case hasFile && !hasImage:
+		return claudeToolResultDocumentPlaceholder
+	case hasFile && hasImage:
+		return claudeToolResultMediaPlaceholder
+	default:
+		return claudeToolResultImagePlaceholder
+	}
+}
+
+func claudeToolResultRelayNotice(items [][]byte) string {
+	hasImage, hasFile := classifyClaudeRelayedToolMedia(items)
+	switch {
+	case hasFile && !hasImage:
+		return claudeToolResultDocumentRelayNotice
+	case hasFile && hasImage:
+		return claudeToolResultMediaRelayNotice
+	default:
+		return claudeToolResultImageRelayNotice
+	}
+}
+
+func classifyClaudeRelayedToolMedia(items [][]byte) (hasImage, hasFile bool) {
+	for _, item := range items {
+		switch gjson.GetBytes(item, "type").String() {
+		case "file":
+			hasFile = true
+		case "image_url":
+			hasImage = true
+		}
+	}
+	return hasImage, hasFile
+}
+
+func appendOpenAIToolResultDocument(item gjson.Result, parts *[]string, relayedMedia *[][]byte) {
+	if text, ok := translatorcommon.ClaudeDocumentTextBlock(item); ok {
+		*parts = append(*parts, text)
+		return
+	}
+	if translatorcommon.ExpandClaudeContentDocument(
+		item,
+		func(text string) { *parts = append(*parts, text) },
+		func(image gjson.Result) ([]byte, bool) {
+			converted, ok := convertClaudeContentPart(image)
+			if !ok {
+				return nil, false
+			}
+			return []byte(converted), true
+		},
+		func(image []byte) { *relayedMedia = append(*relayedMedia, image) },
+		nil,
+	) {
+		return
+	}
+	if converted, ok := convertClaudeContentPart(item); ok {
+		*relayedMedia = append(*relayedMedia, []byte(converted))
+		return
+	}
+	*parts = append(*parts, claudeToolResultUnsupportedDocument)
 }

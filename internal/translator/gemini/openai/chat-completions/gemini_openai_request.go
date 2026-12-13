@@ -68,12 +68,21 @@ func ConvertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 		out, _ = sjson.SetBytes(out, "generationConfig.topK", tkr.Num)
 	}
 
+	// OpenAI max token aliases -> Gemini maxOutputTokens.
+	if mt := gjson.GetBytes(rawJSON, "max_tokens"); mt.Exists() && mt.Type == gjson.Number {
+		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", mt.Num)
+	} else if mct := gjson.GetBytes(rawJSON, "max_completion_tokens"); mct.Exists() && mct.Type == gjson.Number {
+		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", mct.Num)
+	}
+
 	// Candidate count (OpenAI 'n' parameter)
 	if n := gjson.GetBytes(rawJSON, "n"); n.Exists() && n.Type == gjson.Number {
 		if val := n.Int(); val > 1 {
 			out, _ = sjson.SetBytes(out, "generationConfig.candidateCount", val)
 		}
 	}
+
+	out = applyOpenAIResponseFormatToGemini(out, rawJSON)
 
 	// Map OpenAI modalities -> Gemini generationConfig.responseModalities
 	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
@@ -170,57 +179,71 @@ func ConvertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 			} else if role == "user" || ((role == "system" || role == "developer") && len(arr) == 1) {
 				// Build single user content node to avoid splitting into multiple contents
 				node := []byte(`{"role":"user","parts":[]}`)
+				partCount := 0
 				if content.Type == gjson.String {
-					node, _ = sjson.SetBytes(node, "parts.0.text", content.String())
+					if content.String() != "" {
+						node, _ = sjson.SetBytes(node, "parts.0.text", content.String())
+						partCount++
+					}
 				} else if content.IsArray() {
 					items := content.Array()
-					p := 0
 					for _, item := range items {
 						switch item.Get("type").String() {
 						case "text":
 							text := item.Get("text").String()
 							if text != "" {
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".text", text)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".text", text)
+								partCount++
 							}
-							p++
 						case "image_url":
-							imageURL := item.Get("image_url.url").String()
-							if len(imageURL) > 5 {
-								pieces := strings.SplitN(imageURL[5:], ";", 2)
-								if len(pieces) == 2 && len(pieces[1]) > 7 {
-									mime := pieces[0]
-									data := pieces[1][7:]
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mime)
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", geminiFunctionThoughtSignature)
-									p++
-								}
+							if mimeType, data, ok := parseOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.mime_type", mimeType)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.data", data)
+								partCount++
+							}
+						case "video_url":
+							if mimeType, data, ok := parseOpenAIDataURL(item.Get("video_url.url").String()); ok {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.mime_type", mimeType)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.data", data)
+								partCount++
 							}
 						case "file":
 							filename := item.Get("file.filename").String()
 							fileData := item.Get("file.file_data").String()
-							ext := ""
-							if sp := strings.Split(filename, "."); len(sp) > 1 {
-								ext = sp[len(sp)-1]
-							}
-							if mimeType, ok := misc.MimeTypes[ext]; ok {
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mimeType)
-								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", fileData)
-								p++
+							if mimeType, ok := openAIFileMimeType(filename, fileData); ok {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.mime_type", mimeType)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.data", fileData)
+								partCount++
 							} else {
-								log.Warnf("Unknown file name extension '%s' in user message, skip", ext)
+								log.Warnf("Unknown file name or invalid data '%s' in user message, skip", filename)
+							}
+						case "input_audio":
+							audioData := item.Get("input_audio.data").String()
+							if audioData != "" {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.mime_type", openAIInputAudioMimeType(item.Get("input_audio.format").String()))
+								node, _ = sjson.SetBytes(node, "parts."+itoa(partCount)+".inlineData.data", audioData)
+								partCount++
 							}
 						}
 					}
 				}
-				out, _ = sjson.SetRawBytes(out, "contents.-1", node)
+				if partCount > 0 {
+					out, _ = sjson.SetRawBytes(out, "contents.-1", node)
+				}
 			} else if role == "assistant" {
 				node := []byte(`{"role":"model","parts":[]}`)
 				p := 0
+				if reasoningContent := m.Get("reasoning_content"); reasoningContent.Type == gjson.String && reasoningContent.String() != "" {
+					node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".text", reasoningContent.String())
+					node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thought", true)
+					p++
+				}
 				if content.Type == gjson.String {
 					// Assistant text -> single model content
-					node, _ = sjson.SetBytes(node, "parts.-1.text", content.String())
-					p++
+					if content.String() != "" {
+						node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".text", content.String())
+						p++
+					}
 				} else if content.IsArray() {
 					// Assistant multimodal content (e.g. text + image) -> single model content with parts
 					for _, item := range content.Array() {
@@ -233,17 +256,11 @@ func ConvertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 							p++
 						case "image_url":
 							// If the assistant returned an inline data URL, preserve it for history fidelity.
-							imageURL := item.Get("image_url.url").String()
-							if len(imageURL) > 5 { // expect data:...
-								pieces := strings.SplitN(imageURL[5:], ";", 2)
-								if len(pieces) == 2 && len(pieces[1]) > 7 {
-									mime := pieces[0]
-									data := pieces[1][7:]
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mime)
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
-									node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", geminiFunctionThoughtSignature)
-									p++
-								}
+							if mimeType, data, ok := parseOpenAIDataURL(item.Get("image_url.url").String()); ok {
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.mime_type", mimeType)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".inlineData.data", data)
+								node, _ = sjson.SetBytes(node, "parts."+itoa(p)+".thoughtSignature", geminiFunctionThoughtSignature)
+								p++
 							}
 						}
 					}
@@ -288,7 +305,9 @@ func ConvertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 						out, _ = sjson.SetRawBytes(out, "contents.-1", toolNode)
 					}
 				} else {
-					out, _ = sjson.SetRawBytes(out, "contents.-1", node)
+					if p > 0 {
+						out, _ = sjson.SetRawBytes(out, "contents.-1", node)
+					}
 				}
 			}
 		}
@@ -424,6 +443,77 @@ func openAIToolCallGeminiThoughtSignature(toolCall gjson.Result) string {
 		}
 	}
 	return geminiFunctionThoughtSignature
+}
+
+func parseOpenAIDataURL(raw string) (mimeType, data string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "data:") {
+		return "", "", false
+	}
+	meta, payload, found := strings.Cut(raw[len("data:"):], ",")
+	if !found || strings.TrimSpace(payload) == "" || !strings.Contains(strings.ToLower(meta), ";base64") {
+		return "", "", false
+	}
+	mimeType = strings.TrimSpace(strings.SplitN(meta, ";", 2)[0])
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType, strings.TrimSpace(payload), true
+}
+
+func openAIFileMimeType(filename, data string) (string, bool) {
+	if strings.TrimSpace(data) == "" {
+		return "", false
+	}
+	filename = strings.TrimSpace(filename)
+	if dot := strings.LastIndexByte(filename, '.'); dot >= 0 && dot+1 < len(filename) {
+		ext := strings.ToLower(filename[dot+1:])
+		if mimeType, ok := misc.MimeTypes[ext]; ok {
+			return mimeType, true
+		}
+	}
+	return "", false
+}
+
+func openAIInputAudioMimeType(audioFormat string) string {
+	switch strings.ToLower(strings.TrimSpace(audioFormat)) {
+	case "", "wav":
+		return "audio/wav"
+	case "mp3":
+		return "audio/mpeg"
+	case "ogg":
+		return "audio/ogg"
+	case "flac":
+		return "audio/flac"
+	case "aac":
+		return "audio/aac"
+	case "webm":
+		return "audio/webm"
+	case "pcm16":
+		return "audio/pcm"
+	case "g711_ulaw", "g711_alaw":
+		return "audio/basic"
+	default:
+		return "audio/" + strings.TrimSpace(audioFormat)
+	}
+}
+
+func applyOpenAIResponseFormatToGemini(body, rawJSON []byte) []byte {
+	responseFormat := gjson.GetBytes(rawJSON, "response_format")
+	if !responseFormat.Exists() {
+		return body
+	}
+	switch strings.ToLower(strings.TrimSpace(responseFormat.Get("type").String())) {
+	case "json_object":
+		body, _ = sjson.SetBytes(body, "generationConfig.responseMimeType", "application/json")
+	case "json_schema":
+		body, _ = sjson.SetBytes(body, "generationConfig.responseMimeType", "application/json")
+		body, _ = sjson.DeleteBytes(body, "generationConfig.responseSchema")
+		if schema := responseFormat.Get("json_schema.schema"); schema.Exists() {
+			body, _ = sjson.SetRawBytes(body, "generationConfig.responseJsonSchema", []byte(schema.Raw))
+		}
+	}
+	return body
 }
 
 // itoa converts int to string without strconv import for few usages.

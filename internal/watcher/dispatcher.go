@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"time"
@@ -87,7 +88,8 @@ func (w *Watcher) refreshAuthState(force bool) {
 	authDir := w.authDir
 	previous := w.snapshotRevisionsLocked()
 	w.clientsMutex.RUnlock()
-	auths := snapshotCoreAuthsFunc(cfg, authDir)
+	previous.incomplete = make(map[string]struct{})
+	auths := snapshotCoreAuthsFunc(cfg, authDir, previous.incomplete)
 	w.refreshAuthStateFromSnapshot(force, auths, previous)
 }
 
@@ -106,8 +108,9 @@ func (w *Watcher) refreshAuthStateFromFileAuths(force bool, fileAuths []*coreaut
 }
 
 type authSnapshotRevisions struct {
-	auths map[string]uint64
-	files map[string]uint64
+	auths      map[string]uint64
+	files      map[string]uint64
+	incomplete map[string]struct{}
 }
 
 func (w *Watcher) snapshotRevisionsLocked() authSnapshotRevisions {
@@ -132,7 +135,7 @@ func (w *Watcher) refreshAuthStateFromSnapshot(force bool, auths []*coreauth.Aut
 		}
 	}
 	for _, auth := range w.currentAuths {
-		if auth != nil && changedDuringScan(auth) {
+		if auth != nil && (changedDuringScan(auth) || w.authPathIncomplete(auth, previous.incomplete)) {
 			auths = append(auths, auth.Clone())
 		}
 	}
@@ -141,6 +144,11 @@ func (w *Watcher) refreshAuthStateFromSnapshot(force bool, auths []*coreauth.Aut
 			if a != nil {
 				auths = append(auths, a.Clone())
 			}
+		}
+	}
+	for path := range w.lastAuthHashes {
+		if w.scanPathIncomplete(path, previous.incomplete) {
+			delete(w.lastAuthHashes, path)
 		}
 	}
 	updates := w.prepareAuthUpdatesLocked(auths, force)
@@ -329,7 +337,7 @@ func normalizeAuth(a *coreauth.Auth) *coreauth.Auth {
 	return clone
 }
 
-func snapshotCoreAuths(cfg *config.Config, authDir string) []*coreauth.Auth {
+func snapshotCoreAuths(cfg *config.Config, authDir string, incomplete ...map[string]struct{}) []*coreauth.Auth {
 	out := snapshotConfigAuths(cfg, authDir)
 	ctx := &synthesizer.SynthesisContext{
 		Config:      cfg,
@@ -338,6 +346,9 @@ func snapshotCoreAuths(cfg *config.Config, authDir string) []*coreauth.Auth {
 		IDGenerator: synthesizer.NewStableIDGenerator(),
 	}
 
+	if len(incomplete) > 0 {
+		ctx.IncompleteFiles = incomplete[0]
+	}
 	fileSynth := synthesizer.NewFileSynthesizer()
 	if auths, err := fileSynth.Synthesize(ctx); err == nil {
 		out = append(out, auths...)
@@ -359,4 +370,36 @@ func snapshotConfigAuths(cfg *config.Config, authDir string) []*coreauth.Auth {
 		return nil
 	}
 	return auths
+}
+
+// authPathIncomplete preserves only file-backed credentials from a failed scan.
+func (w *Watcher) authPathIncomplete(auth *coreauth.Auth, incomplete map[string]struct{}) bool {
+	if auth == nil {
+		return false
+	}
+	path := auth.Attributes["path"]
+	if path == "" {
+		path = auth.Attributes["source"]
+	}
+	if path == "" {
+		return false
+	}
+	return w.scanPathIncomplete(path, incomplete)
+}
+
+func (w *Watcher) scanPathIncomplete(path string, incomplete map[string]struct{}) bool {
+	normalize := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		return w.normalizeAuthPath(p)
+	}
+	target := normalize(path)
+	for failed := range incomplete {
+		failed = normalize(failed)
+		if target == failed || normalize(filepath.Dir(path)) == failed {
+			return true
+		}
+	}
+	return false
 }

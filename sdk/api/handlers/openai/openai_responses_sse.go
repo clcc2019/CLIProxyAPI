@@ -3,9 +3,13 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
 	"sort"
+	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/api/handlers"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -16,17 +20,20 @@ func writeResponsesSSEChunk(w io.Writer, chunk []byte) bool {
 }
 
 type responsesSSEFramer struct {
-	pending      []byte
-	noticeFilter *responsesNoticeFilter
-	trustedData  bool
-	repairState  responsesCompletedOutputRepairState
+	terminalEvent string
+	lastEvent     string
+	pending       []byte
+	noticeFilter  *responsesNoticeFilter
+	trustedData   bool
+	repairState   responsesCompletedOutputRepairState
 }
 
 func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) bool {
-	if len(chunk) == 0 {
+	if len(chunk) == 0 || f.terminalEvent != "" {
 		return false
 	}
-	if len(f.pending) == 0 && responsesSSECanWriteDirect(chunk, f.trustedData, f.noticeFilter) {
+	frameLen := responsesSSEFrameLen(chunk)
+	if len(f.pending) == 0 && (frameLen == len(chunk) || (frameLen == 0 && responsesSSEDataLinesComplete(chunk))) && responsesSSECanWriteDirect(chunk, f.trustedData, f.noticeFilter) {
 		return writeResponsesSSEChunk(w, f.processFrame(chunk))
 	}
 	if responsesSSENeedsLineBreak(f.pending, chunk) {
@@ -44,6 +51,10 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) bool {
 		frame = f.processFrame(frame)
 		wrote = writeResponsesSSEChunk(w, frame) || wrote
 		consumed += frameLen
+		if f.terminalEvent != "" {
+			f.pending = f.pending[:0]
+			return wrote
+		}
 	}
 	if consumed > 0 {
 		copy(f.pending, f.pending[consumed:])
@@ -53,7 +64,7 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) bool {
 		f.pending = f.pending[:0]
 		return wrote
 	}
-	if len(f.pending) == 0 || !responsesSSECanEmitWithoutDelimiterWithNoticeFilter(f.pending, f.trustedData, f.noticeFilter) {
+	if len(f.pending) == 0 || !responsesSSECanEmitWithoutDelimiterWithNoticeFilter(f.pending, f.trustedData, f.noticeFilter) || !responsesSSEDataLinesComplete(f.pending) {
 		return wrote
 	}
 	frame := f.pending
@@ -64,14 +75,14 @@ func (f *responsesSSEFramer) WriteChunk(w io.Writer, chunk []byte) bool {
 }
 
 func (f *responsesSSEFramer) Flush(w io.Writer) bool {
-	if len(f.pending) == 0 {
+	if len(f.pending) == 0 || f.terminalEvent != "" {
 		return false
 	}
 	if len(bytes.TrimSpace(f.pending)) == 0 {
 		f.pending = f.pending[:0]
 		return false
 	}
-	if !responsesSSECanEmitWithoutDelimiterWithNoticeFilter(f.pending, f.trustedData, f.noticeFilter) {
+	if !responsesSSECanEmitWithoutDelimiterWithNoticeFilter(f.pending, f.trustedData, f.noticeFilter) || !responsesSSEDataLinesComplete(f.pending) {
 		f.pending = f.pending[:0]
 		return false
 	}
@@ -91,6 +102,23 @@ func (f *responsesSSEFramer) processFrame(frame []byte) []byte {
 	}
 	if len(frame) == 0 {
 		return frame
+	}
+	if payload, ok := responsesSSEDataPayload(frame); ok && json.Valid(payload) {
+		eventType := gjson.GetBytes(payload, "type").String()
+		// A terminal event name also works for compatible providers which omit type.
+		for _, line := range bytes.Split(frame, []byte("\n")) {
+			if name, found := strings.CutPrefix(strings.TrimSpace(string(line)), "event:"); found {
+				name = strings.TrimSpace(name)
+				if responsesSSETerminalEvent(name) || eventType == "" {
+					eventType = name
+				}
+				break
+			}
+		}
+		f.lastEvent = eventType
+		if responsesSSETerminalEvent(eventType) {
+			f.terminalEvent = eventType
+		}
 	}
 	return f.repairState.PatchFrame(frame)
 }
@@ -190,4 +218,28 @@ func (s *responsesCompletedOutputRepairState) outputItems() []json.RawMessage {
 	}
 	items = append(items, s.outputItemsFallback...)
 	return items
+}
+
+// CloseError mirrors the community Responses endpoint: channel EOF alone does
+// not prove that the upstream completed a response.
+func (f *responsesSSEFramer) CloseError(w io.Writer) *interfaces.ErrorMessage {
+	f.Flush(w)
+	if f.terminalEvent != "" {
+		return nil
+	}
+	lastEvent := f.lastEvent
+	if lastEvent == "" {
+		lastEvent = "none"
+	}
+	return &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway,
+		Error: fmt.Errorf("upstream stream closed before a terminal event (last event: %s)", lastEvent)}
+}
+
+func responsesSSETerminalEvent(eventType string) bool {
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.failed", "response.done", "response.error", "error":
+		return true
+	default:
+		return false
+	}
 }

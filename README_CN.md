@@ -48,6 +48,7 @@ VisionCoder 还为我们的用户提供 <a href="https://coder.visioncoder.cn" t
 
 - 提供 OpenAI Chat Completions 与 Responses API 端点
 - 提供 Claude Messages 与 token 计数端点
+- 提供 Gemini `generateContent`/`streamGenerateContent` 端点，并支持通过 Gemini API、Vertex AI 或 `interactions-api-key` 凭据访问原生 Gemini Interactions（`POST /v1beta/interactions`）
 - 新增 OpenAI Codex（GPT 系列）OAuth 支持，默认使用设备码登录，并保留浏览器回调登录
 - 新增 Claude Code 支持（OAuth 登录）
 - 新增 Grok Build 支持（OAuth 登录）

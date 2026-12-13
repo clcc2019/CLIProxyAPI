@@ -63,6 +63,7 @@ func (cfg *Config) normalizeLoadedConfig(configFile string) error {
 	if cfg.MaxRetryCredentials < 0 {
 		cfg.MaxRetryCredentials = 0
 	}
+	cfg.AuthFileMaxConcurrency = cfg.EffectiveAuthFileMaxConcurrency()
 	cfg.CredentialConcurrency = cfg.CredentialConcurrency.WithDefaults()
 	if err := ValidateCredentialConcurrency(cfg.CredentialConcurrency); err != nil {
 		return err
@@ -79,6 +80,7 @@ func (cfg *Config) normalizeLoadedConfig(configFile string) error {
 
 	// Sanitize Gemini and Vertex-compatible API key configuration.
 	cfg.SanitizeGeminiKeys()
+	cfg.SanitizeInteractionsKeys()
 	cfg.SanitizeVertexCompatKeys()
 
 	cfg.ModelPrices = NormalizeModelPrices(cfg.ModelPrices)
@@ -101,9 +103,8 @@ func (cfg *Config) normalizeLoadedConfig(configFile string) error {
 	// Normalize OAuth provider model exclusion map.
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 
-	// Normalize global OAuth model name aliases.
+	// Normalize channel-level OAuth model name aliases.
 	cfg.SanitizeOAuthModelAlias()
-	cfg.SanitizeModelAliases()
 
 	// Validate raw payload rules and drop invalid entries.
 	cfg.SanitizePayloadRules()

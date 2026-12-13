@@ -392,10 +392,10 @@ func TestPrepareCodexHTTPCallUsesAgentAssertionForResponsesAndCompact(t *testing
 		if envelope["task_id"] != "task-http" {
 			t.Fatalf("task_id for %s = %q", test.targetURL, envelope["task_id"])
 		}
-		if got := call.prepared.httpReq.Header[codexHeaderChatGPTAccountID]; len(got) != 1 || got[0] != "account-test" {
+		if got := call.prepared.httpReq.Header.Values(codexHeaderChatGPTAccountID); len(got) != 1 || got[0] != "account-test" {
 			t.Fatalf("account header for %s = %#v", test.targetURL, got)
 		}
-		if got := call.prepared.httpReq.Header.Get(codexHeaderOpenAIFedramp); got != "true" {
+		if got := call.prepared.httpReq.Header.Get(codexHeaderOpenAIFedramp); got != "" {
 			t.Fatalf("fedramp header for %s = %q", test.targetURL, got)
 		}
 		if got := call.prepared.httpReq.Header.Get("Accept"); got != test.accept {
@@ -410,23 +410,6 @@ func TestPrepareCodexHTTPCallUsesAgentAssertionForResponsesAndCompact(t *testing
 		if got := call.prepared.httpReq.Header.Get("Originator"); got == "" {
 			t.Fatalf("Originator for %s is empty", test.targetURL)
 		}
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUsesAgentAssertion(t *testing.T) {
-	auth, _, _ := newCodexAgentIdentityTestAuth(t, "task-ws")
-	auth.Attributes = map[string]string{"header:Authorization": "Bearer must-not-win"}
-	authorization, err := NewCodexExecutor(nil).codexAuthorization(context.Background(), auth, "")
-	if err != nil {
-		t.Fatalf("codexAuthorization: %v", err)
-	}
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, authorization, nil)
-	envelope := decodeCodexAgentAssertionForTest(t, headers.Get("Authorization"))
-	if envelope["task_id"] != "task-ws" {
-		t.Fatalf("task_id = %q, want task-ws", envelope["task_id"])
-	}
-	if got := headers[codexHeaderChatGPTAccountID]; len(got) != 1 || got[0] != "account-test" {
-		t.Fatalf("account header = %#v, want account-test", got)
 	}
 }
 

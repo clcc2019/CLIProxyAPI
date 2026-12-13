@@ -209,12 +209,14 @@ func (b *Builder) Build() (*Service, error) {
 		strategy := ""
 		sessionAffinity := false
 		sessionAffinityTTL := ""
+		sessionAffinityRebindOn := ""
 		if b.cfg != nil {
 			strategy = b.cfg.Routing.Strategy
 			sessionAffinity = b.cfg.Routing.SessionAffinity
 			sessionAffinityTTL = b.cfg.Routing.SessionAffinityTTL
+			sessionAffinityRebindOn = b.cfg.Routing.SessionAffinityRebindOn
 		}
-		selector := configuredCredentialSelector(strategy, sessionAffinity, sessionAffinityTTL)
+		selector := configuredCredentialSelector(strategy, sessionAffinity, sessionAffinityTTL, sessionAffinityRebindOn)
 
 		coreManager = coreauth.NewManager(tokenStore, selector, nil)
 	}

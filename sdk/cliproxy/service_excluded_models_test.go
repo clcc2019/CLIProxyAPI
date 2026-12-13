@@ -318,6 +318,135 @@ func TestRegisterModelsForAuth_OpenAICompatibilityUsesAPIKeyModels(t *testing.T)
 	}
 }
 
+func TestRegisterModelsForAuth_OpenAICompatibilityAppliesAuthAliasAndExclusions(t *testing.T) {
+	service := &Service{
+		cfg: &config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{{
+				Name:    "provider",
+				BaseURL: "https://provider.example/v1",
+				Models: []config.OpenAICompatibilityModel{
+					{Name: "upstream-excluded", Alias: "public-excluded"},
+					{Name: "upstream-routed", Alias: "public-routed"},
+				},
+			}},
+		},
+	}
+	auth := &coreauth.Auth{
+		ID:       "auth-openai-compat-policy",
+		Provider: "openai-compatibility",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"auth_kind":       "api_key",
+			"compat_name":     "provider",
+			"provider_key":    "provider",
+			"base_url":        "https://provider.example/v1",
+			"excluded_models": "upstream-excluded",
+		},
+	}
+	coreauth.SetOAuthModelAliasesAttribute(auth, []config.OAuthModelAlias{{
+		Name:  "upstream-routed",
+		Alias: "auth-routed",
+	}})
+
+	modelRegistry := internalregistry.GetGlobalRegistry()
+	modelRegistry.UnregisterClient(auth.ID)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+
+	service.registerModelsForAuth(auth)
+	models := modelRegistry.GetModelsForClient(auth.ID)
+	if len(models) != 1 {
+		t.Fatalf("registered models = %#v, want one auth-policy alias", models)
+	}
+	if models[0].ID != "auth-routed" || models[0].Name != "upstream-routed" {
+		t.Fatalf("registered model = %#v, want auth-routed -> upstream-routed", models[0])
+	}
+}
+
+func TestRegisterModelsForAuth_OpenAICompatibilityAppliesProviderAliasAndExclusions(t *testing.T) {
+	service := &Service{
+		cfg: &config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{{
+				Name:    "provider",
+				BaseURL: "https://provider.example/v1",
+				Models: []config.OpenAICompatibilityModel{
+					{Name: "upstream-excluded", Alias: "public-excluded"},
+					{Name: "upstream-routed", Alias: "public-routed"},
+				},
+			}},
+			OAuthExcludedModels: map[string][]string{
+				"provider": {"upstream-excluded"},
+			},
+			OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				"provider": {{Name: "upstream-routed", Alias: "provider-routed"}},
+			},
+		},
+	}
+	auth := &coreauth.Auth{
+		ID:       "auth-openai-compat-provider-policy",
+		Provider: "openai-compatibility",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"compat_name":  "provider",
+			"provider_key": "provider",
+			"base_url":     "https://provider.example/v1",
+		},
+	}
+
+	modelRegistry := internalregistry.GetGlobalRegistry()
+	modelRegistry.UnregisterClient(auth.ID)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+
+	service.registerModelsForAuth(auth)
+	models := modelRegistry.GetModelsForClient(auth.ID)
+	if len(models) != 1 || models[0].ID != "provider-routed" || models[0].Name != "upstream-routed" {
+		t.Fatalf("registered models = %#v, want provider-routed -> upstream-routed", models)
+	}
+}
+
+func TestRegisterModelsForAuth_ExternalProviderAppliesSharedAuthAlias(t *testing.T) {
+	service := &Service{
+		cfg: &config.Config{
+			OpenAICompatibility: []config.OpenAICompatibility{{
+				Name:    "openai",
+				BaseURL: "https://api.openai.example/v1",
+				Models:  []config.OpenAICompatibilityModel{{Name: "gpt-6-luna"}},
+			}},
+			OAuthModelAlias: map[string][]config.OAuthModelAlias{
+				"codex": {{Name: "gpt-6-luna", Alias: "gpt-6.1-sol"}},
+			},
+		},
+	}
+	auth := &coreauth.Auth{
+		ID:       "auth-external-shared-alias",
+		Provider: "openai",
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			"auth_kind":    "api_key",
+			"api_key":      "test-key",
+			"compat_name":  "openai",
+			"provider_key": "openai",
+			"base_url":     "https://api.openai.example/v1",
+		},
+	}
+
+	modelRegistry := internalregistry.GetGlobalRegistry()
+	modelRegistry.UnregisterClient(auth.ID)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(auth.ID) })
+
+	service.registerModelsForAuth(auth)
+	models := modelRegistry.GetModelsForClient(auth.ID)
+	if len(models) != 1 || models[0].ID != "gpt-6.1-sol" {
+		got := make([]string, 0, len(models))
+		for _, model := range models {
+			if model != nil {
+				got = append(got, model.ID+"->"+model.Name)
+			}
+		}
+		t.Fatalf("registered models = %v, want shared auth alias gpt-6.1-sol", got)
+	}
+}
+
 func TestRegisterModelsForAuth_OpenAICompatibilityEmptyNameUsesBaseURL(t *testing.T) {
 	service := &Service{
 		cfg: &config.Config{

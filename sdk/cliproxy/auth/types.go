@@ -48,6 +48,8 @@ func GetRequestInfo(ctx context.Context) *RequestInfo {
 
 // Auth encapsulates the runtime state and metadata associated with a single credential.
 type Auth struct {
+	// cooldownRecordedSeq is the last dispatch already in flight when cooling began.
+	cooldownRecordedSeq uint64
 	// ID uniquely identifies the auth record across restarts.
 	ID string `json:"id"`
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).
@@ -72,6 +74,8 @@ type Auth struct {
 	Unavailable bool `json:"unavailable"`
 	// ProxyURL overrides the global proxy setting for this auth if provided.
 	ProxyURL string `json:"proxy_url,omitempty"`
+	// ProxyConnectionPool opts an API-key credential into an isolated transport pool.
+	ProxyConnectionPool *ProxyConnectionPoolOverride `json:"proxy_connection_pool,omitempty"`
 	// Attributes stores provider specific metadata needed by executors (immutable configuration).
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
@@ -97,10 +101,6 @@ type Auth struct {
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
-	// codexInstallationIDExplicit distinguishes a caller-selected client
-	// identity from the random default generated for a fresh login. It is a
-	// persistence hint only and is never serialized into an auth file.
-	codexInstallationIDExplicit bool
 
 	Success int64 `json:"-"`
 	Failed  int64 `json:"-"`
@@ -210,6 +210,8 @@ type CreditsSnapshot struct {
 
 // ModelState captures the execution state for a specific model under an auth entry.
 type ModelState struct {
+	// cooldownRecordedSeq is the last dispatch already in flight when cooling began.
+	cooldownRecordedSeq uint64
 	// Status reflects the lifecycle status for this model.
 	Status Status `json:"status"`
 	// StatusMessage provides an optional short description of the status.
@@ -666,29 +668,54 @@ func (a *Auth) cloneSnapshotBaseWithoutRateLimits() Auth {
 
 func (a *Auth) cloneSnapshotBaseWithRateLimits(includeRateLimits bool) Auth {
 	copyAuth := Auth{
-		ID:                          a.ID,
-		Index:                       a.Index,
-		Provider:                    a.Provider,
-		Prefix:                      a.Prefix,
-		FileName:                    a.FileName,
-		Label:                       a.Label,
-		Status:                      a.Status,
-		Disabled:                    a.Disabled,
-		Unavailable:                 a.Unavailable,
-		ProxyURL:                    a.ProxyURL,
-		Quota:                       a.Quota,
-		CreatedAt:                   a.CreatedAt,
-		UpdatedAt:                   a.UpdatedAt,
-		LastRefreshedAt:             a.LastRefreshedAt,
-		NextRefreshAfter:            a.NextRefreshAfter,
-		NextRetryAfter:              a.NextRetryAfter,
-		indexAssigned:               a.indexAssigned,
-		codexInstallationIDExplicit: a.codexInstallationIDExplicit,
+		cooldownRecordedSeq: a.cooldownRecordedSeq,
+		ID:                  a.ID,
+		Index:               a.Index,
+		Provider:            a.Provider,
+		Prefix:              a.Prefix,
+		FileName:            a.FileName,
+		Label:               a.Label,
+		Status:              a.Status,
+		Disabled:            a.Disabled,
+		Unavailable:         a.Unavailable,
+		ProxyURL:            a.ProxyURL,
+		ProxyConnectionPool: a.ProxyConnectionPool.Clone(),
+		Quota:               a.Quota,
+		CreatedAt:           a.CreatedAt,
+		UpdatedAt:           a.UpdatedAt,
+		LastRefreshedAt:     a.LastRefreshedAt,
+		NextRefreshAfter:    a.NextRefreshAfter,
+		NextRetryAfter:      a.NextRetryAfter,
+		indexAssigned:       a.indexAssigned,
 	}
 	if includeRateLimits {
 		copyAuth.RateLimits = cloneRateLimitSnapshots(a.RateLimits)
 	}
 	return copyAuth
+}
+
+// ProxyConnectionPoolOverride carries credential-scoped connection-pool settings.
+type ProxyConnectionPoolOverride struct {
+	Enabled             *bool  `json:"enabled,omitempty"`
+	IdleConnTimeout     string `json:"idle-conn-timeout,omitempty"`
+	MaxIdleConnsPerHost *int   `json:"max-idle-conns-per-host,omitempty"`
+}
+
+// Clone returns an independent snapshot.
+func (o *ProxyConnectionPoolOverride) Clone() *ProxyConnectionPoolOverride {
+	if o == nil {
+		return nil
+	}
+	out := &ProxyConnectionPoolOverride{IdleConnTimeout: o.IdleConnTimeout}
+	if o.Enabled != nil {
+		enabled := *o.Enabled
+		out.Enabled = &enabled
+	}
+	if o.MaxIdleConnsPerHost != nil {
+		maxIdle := *o.MaxIdleConnsPerHost
+		out.MaxIdleConnsPerHost = &maxIdle
+	}
+	return out
 }
 
 func (a *Auth) cloneForExecution() *Auth {

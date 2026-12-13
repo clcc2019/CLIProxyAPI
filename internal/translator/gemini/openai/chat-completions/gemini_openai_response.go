@@ -198,7 +198,7 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 							template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls", []byte(`[]`))
 						}
 
-						functionCallTemplate := []byte(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":""}}`)
+						functionCallTemplate := []byte(`{"id":"","index":0,"type":"function","function":{"name":"","arguments":"{}"}}`)
 						fcName := util.RestoreSanitizedToolName(p.SanitizedNameMap, functionCallResult.Get("name").String())
 						functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "id", fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1)))
 						functionCallTemplate, _ = sjson.SetBytes(functionCallTemplate, "index", functionCallIndex)
@@ -209,6 +209,9 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 						template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
 						template, _ = sjson.SetRawBytes(template, "choices.0.delta.tool_calls.-1", functionCallTemplate)
 					} else if inlineDataResult.Exists() {
+						if partResult.Get("thought").Bool() {
+							continue
+						}
 						data := inlineDataResult.Get("data").String()
 						if data == "" {
 							continue
@@ -244,8 +247,10 @@ func ConvertGeminiResponseToOpenAI(_ context.Context, _ string, originalRequestR
 				var finishReason string
 				if sawToolCall {
 					finishReason = "tool_calls"
-				} else if upstreamFinishReason == "MAX_TOKENS" {
-					finishReason = "max_tokens"
+				} else if strings.EqualFold(strings.TrimSpace(upstreamFinishReason), "MAX_TOKENS") {
+					finishReason = "length"
+				} else if isGeminiContentFilterFinishReason(upstreamFinishReason) {
+					finishReason = "content_filter"
 				} else {
 					finishReason = "stop"
 				}
@@ -339,7 +344,14 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 
 			// Set finish reason.
 			if finishReasonResult := candidate.Get("finishReason"); finishReasonResult.Exists() {
-				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", strings.ToLower(finishReasonResult.String()))
+				finishReason := strings.ToLower(finishReasonResult.String())
+				switch {
+				case strings.EqualFold(strings.TrimSpace(finishReasonResult.String()), "MAX_TOKENS"):
+					finishReason = "length"
+				case isGeminiContentFilterFinishReason(finishReasonResult.String()):
+					finishReason = "content_filter"
+				}
+				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "finish_reason", finishReason)
 				choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "native_finish_reason", strings.ToLower(finishReasonResult.String()))
 			}
 
@@ -373,7 +385,7 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 						if !toolCallsResult.Exists() || !toolCallsResult.IsArray() {
 							choiceTemplate, _ = sjson.SetRawBytes(choiceTemplate, "message.tool_calls", []byte(`[]`))
 						}
-						functionCallItemTemplate := []byte(`{"id":"","type":"function","function":{"name":"","arguments":""}}`)
+						functionCallItemTemplate := []byte(`{"id":"","type":"function","function":{"name":"","arguments":"{}"}}`)
 						fcName := util.RestoreSanitizedToolName(sanitizedNameMap, functionCallResult.Get("name").String())
 						functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "id", fmt.Sprintf("%s-%d-%d", fcName, time.Now().UnixNano(), atomic.AddUint64(&functionCallIDCounter, 1)))
 						functionCallItemTemplate, _ = sjson.SetBytes(functionCallItemTemplate, "function.name", fcName)
@@ -383,6 +395,9 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 						choiceTemplate, _ = sjson.SetBytes(choiceTemplate, "message.role", "assistant")
 						choiceTemplate, _ = sjson.SetRawBytes(choiceTemplate, "message.tool_calls.-1", functionCallItemTemplate)
 					} else if inlineDataResult.Exists() {
+						if partResult.Get("thought").Bool() {
+							continue
+						}
 						data := inlineDataResult.Get("data").String()
 						if data != "" {
 							mimeType := inlineDataResult.Get("mimeType").String()
@@ -420,4 +435,13 @@ func ConvertGeminiResponseToOpenAINonStream(_ context.Context, _ string, origina
 	}
 
 	return template
+}
+
+func isGeminiContentFilterFinishReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL":
+		return true
+	default:
+		return false
+	}
 }

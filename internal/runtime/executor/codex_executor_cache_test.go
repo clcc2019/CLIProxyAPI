@@ -445,11 +445,11 @@ func TestPrepareCodexHTTPCallPreservesOfficialCLIIdentityHeaders(t *testing.T) {
 	if got := call.prepared.httpReq.Header.Get(codexHeaderOfficialThreadID); got != "cli-thread" {
 		t.Fatalf("Thread-Id = %q, want cli-thread", got)
 	}
-	if got := call.prepared.httpReq.Header.Get("X-Client-Request-Id"); got != "cli-thread" {
-		t.Fatalf("X-Client-Request-Id = %q, want cli-thread", got)
+	if got := call.prepared.httpReq.Header.Get("X-Client-Request-Id"); got != "" {
+		t.Fatalf("X-Client-Request-Id must not be synthesized: %q", got)
 	}
-	if got := call.prepared.httpReq.Header.Get(codexHeaderWindowID); got != "cli-thread:0" {
-		t.Fatalf("%s = %q, want cli-thread:0", codexHeaderWindowID, got)
+	if got := call.prepared.httpReq.Header.Get(codexHeaderWindowID); got != "" {
+		t.Fatalf("%s = %q, want empty", codexHeaderWindowID, got)
 	}
 }
 
@@ -489,8 +489,8 @@ func TestPrepareCodexHTTPCallUsesOfficialThreadHeaderForPromptCache(t *testing.T
 	if got := call.prepared.httpReq.Header.Get(codexHeaderOfficialThreadID); got != "official-thread" {
 		t.Fatalf("%s = %q, want official-thread", codexHeaderOfficialThreadID, got)
 	}
-	if got := call.prepared.httpReq.Header.Get("X-Client-Request-Id"); got != "official-thread" {
-		t.Fatalf("X-Client-Request-Id = %q, want official-thread", got)
+	if got := call.prepared.httpReq.Header.Get("X-Client-Request-Id"); got != "" {
+		t.Fatalf("X-Client-Request-Id must not be synthesized: %q", got)
 	}
 	if got := call.prepared.httpReq.Header.Get(codexHeaderSessionID); got != "" {
 		t.Fatalf("%s = %q, want omitted", codexHeaderSessionID, got)
@@ -1085,8 +1085,8 @@ func TestPrepareCodexHTTPCallAppliesHeadersAndPreservesLogBody(t *testing.T) {
 	if !bytes.Equal(call.requestLog.Body, call.prepared.body) {
 		t.Fatalf("requestLog.Body = %q, want prepared body %q", string(call.requestLog.Body), string(call.prepared.body))
 	}
-	if id := gjson.GetBytes(call.prepared.body, "client_metadata.x-codex-installation-id").String(); id == "" {
-		t.Fatalf("prepared body should include client_metadata.x-codex-installation-id, got %s", call.prepared.body)
+	if id := gjson.GetBytes(call.prepared.body, "client_metadata.x-codex-installation-id").String(); id != "" {
+		t.Fatalf("prepared body must not synthesize client_metadata.x-codex-installation-id, got %s", call.prepared.body)
 	}
 	if got := call.requestLog.URL; got != "https://example.com/responses" {
 		t.Fatalf("requestLog.URL = %q, want %q", got, "https://example.com/responses")

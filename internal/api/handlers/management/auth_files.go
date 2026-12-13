@@ -231,6 +231,9 @@ func (h *Handler) listAuthFilesFromManagerPage(c *gin.Context, codexSubscription
 	if c.Request.Context().Err() != nil {
 		return true
 	}
+	if h.listUniqueAuthFilesPage(c, manager, codexSubscriptionMode, q, summaries) {
+		return true
+	}
 	entrySubscriptionMode := codexSubscriptionMode
 	deferRefreshToPage := codexSubscriptionMode == codexSubscriptionListRefresh
 	includePageRecentRequests := q.IncludeRecentRequests || q.PageRecentRequests

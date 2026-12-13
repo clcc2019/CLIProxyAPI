@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -515,6 +516,8 @@ func (s *Service) ensureExecutorsForAuthWithMode(a *coreauth.Auth, forceReplace 
 		s.coreManager.RegisterExecutor(executor.NewClaudeExecutor(s.cfg))
 	case strings.EqualFold(a.Provider, "gemini"), strings.EqualFold(a.Provider, "aistudio"):
 		s.coreManager.RegisterExecutor(executor.NewGeminiExecutor(s.cfg))
+	case strings.EqualFold(a.Provider, "gemini-interactions"):
+		s.coreManager.RegisterExecutor(executor.NewGeminiInteractionsExecutor(s.cfg))
 	case strings.EqualFold(a.Provider, "vertex"):
 		s.coreManager.RegisterExecutor(executor.NewGeminiVertexExecutor(s.cfg))
 	case strings.EqualFold(a.Provider, "gemini-cli"):
@@ -590,7 +593,7 @@ func executorRebindKeyForAuth(auth *coreauth.Auth) string {
 		return "compat:openai-compatibility"
 	}
 	switch provider {
-	case "claude", "kimi", "xai", "gemini", "vertex", "gemini-cli", "aistudio", "antigravity":
+	case "claude", "kimi", "xai", "gemini", "gemini-interactions", "vertex", "gemini-cli", "aistudio", "antigravity":
 		return provider
 	default:
 		return "compat:" + provider
@@ -608,11 +611,13 @@ func (s *Service) applyConfigUpdate(newCfg *config.Config) {
 	previousStrategy := ""
 	var previousSessionAffinity bool
 	var previousSessionAffinityTTL string
+	var previousSessionAffinityRebindOn string
 	s.cfgMu.RLock()
 	if s.cfg != nil {
 		previousStrategy = strings.ToLower(strings.TrimSpace(s.cfg.Routing.Strategy))
 		previousSessionAffinity = s.cfg.Routing.SessionAffinity
 		previousSessionAffinityTTL = s.cfg.Routing.SessionAffinityTTL
+		previousSessionAffinityRebindOn = s.cfg.Routing.SessionAffinityRebindOn
 	}
 	s.cfgMu.RUnlock()
 
@@ -634,13 +639,15 @@ func (s *Service) applyConfigUpdate(newCfg *config.Config) {
 
 	nextSessionAffinity := newCfg.Routing.SessionAffinity
 	nextSessionAffinityTTL := newCfg.Routing.SessionAffinityTTL
+	nextSessionAffinityRebindOn := newCfg.Routing.SessionAffinityRebindOn
 
 	selectorChanged := previousStrategy != nextStrategy ||
 		previousSessionAffinity != nextSessionAffinity ||
-		previousSessionAffinityTTL != nextSessionAffinityTTL
+		previousSessionAffinityTTL != nextSessionAffinityTTL ||
+		!strings.EqualFold(strings.TrimSpace(previousSessionAffinityRebindOn), strings.TrimSpace(nextSessionAffinityRebindOn))
 
 	if s.coreManager != nil && selectorChanged {
-		s.coreManager.SetSelector(configuredCredentialSelector(nextStrategy, nextSessionAffinity, nextSessionAffinityTTL))
+		s.coreManager.SetSelector(configuredCredentialSelector(nextStrategy, nextSessionAffinity, nextSessionAffinityTTL, nextSessionAffinityRebindOn))
 	}
 
 	s.applyRetryConfig(newCfg)
@@ -723,6 +730,7 @@ func (s *Service) registerHomeExecutors() {
 	// requiring any local auth-dir credentials.
 	s.coreManager.RegisterExecutor(s.newCodexAutoExecutor())
 	s.coreManager.RegisterExecutor(executor.NewGeminiExecutor(s.cfg))
+	s.coreManager.RegisterExecutor(executor.NewGeminiInteractionsExecutor(s.cfg))
 	s.coreManager.RegisterExecutor(executor.NewGeminiVertexExecutor(s.cfg))
 	s.coreManager.RegisterExecutor(executor.NewGeminiCLIExecutor(s.cfg))
 	s.coreManager.RegisterExecutor(executor.NewAntigravityExecutor(s.cfg))
@@ -1344,6 +1352,23 @@ func (s *Service) registerModelsForAuthWithOptions(a *coreauth.Auth, useCodexRem
 		provider = "openai-compatibility"
 	}
 	excluded := s.oauthExcludedModels(provider, authKind)
+	if compatDetected {
+		seenExcluded := make(map[string]struct{}, len(excluded))
+		for _, pattern := range excluded {
+			seenExcluded[strings.ToLower(strings.TrimSpace(pattern))] = struct{}{}
+		}
+		for _, pattern := range s.oauthExcludedModels(compatProviderKey, authKind) {
+			key := strings.ToLower(strings.TrimSpace(pattern))
+			if key == "" {
+				continue
+			}
+			if _, exists := seenExcluded[key]; exists {
+				continue
+			}
+			seenExcluded[key] = struct{}{}
+			excluded = append(excluded, pattern)
+		}
+	}
 	// The synthesizer pre-merges per-account and global exclusions into the "excluded_models" attribute.
 	// If this attribute is present, it represents the complete list of exclusions and overrides the global config.
 	if a.Attributes != nil {
@@ -1353,9 +1378,13 @@ func (s *Service) registerModelsForAuthWithOptions(a *coreauth.Auth, useCodexRem
 	}
 	var models []*ModelInfo
 	switch provider {
-	case "gemini":
+	case "gemini", "gemini-interactions":
 		models = registry.GetGeminiModels()
-		if entry := s.resolveConfigGeminiKey(a); entry != nil {
+		entry := s.resolveConfigGeminiKey(a)
+		if provider == "gemini-interactions" {
+			entry = s.resolveConfigInteractionsKey(a)
+		}
+		if entry != nil {
 			if len(entry.Models) > 0 {
 				models = buildGeminiConfigModels(entry)
 			}
@@ -1473,7 +1502,12 @@ func (s *Service) registerModelsForAuthWithOptions(a *coreauth.Auth, useCodexRem
 					GlobalModelRegistry().UnregisterClient(a.ID)
 					return
 				}
-				models = applyGlobalModelAliases(s.cfg.ModelAliases, models, models)
+				models = applyExcludedModels(models, excluded)
+				models = applyOAuthModelAliasForAuth(s.cfg, providerKey, authKind, a.Attributes, models)
+				if len(models) == 0 {
+					GlobalModelRegistry().UnregisterClient(a.ID)
+					return
+				}
 				s.registerResolvedModelsForAuth(a, providerKey, applyModelPrefixes(models, a.Prefix, s.cfg.ForceModelPrefix))
 				return
 			}
@@ -1484,13 +1518,7 @@ func (s *Service) registerModelsForAuthWithOptions(a *coreauth.Auth, useCodexRem
 			}
 		}
 	}
-	sourceModels := models
-	models = applyOAuthModelAlias(s.cfg, provider, authKind, models)
-	var globalAliases []config.ModelAlias
-	if s.cfg != nil {
-		globalAliases = s.cfg.ModelAliases
-	}
-	models = applyGlobalModelAliases(globalAliases, sourceModels, models)
+	models = applyOAuthModelAliasForAuth(s.cfg, provider, authKind, a.Attributes, models)
 	if len(models) > 0 {
 		key := provider
 		if key == "" {
@@ -1615,6 +1643,37 @@ func (s *Service) resolveConfigGeminiKey(auth *coreauth.Auth) *config.GeminiKey 
 	}
 	for i := range s.cfg.GeminiKey {
 		entry := &s.cfg.GeminiKey[i]
+		cfgKey := strings.TrimSpace(entry.APIKey)
+		cfgBase := strings.TrimSpace(entry.BaseURL)
+		if attrKey != "" && strings.EqualFold(cfgKey, attrKey) {
+			if cfgBase == "" || strings.EqualFold(cfgBase, attrBase) {
+				return entry
+			}
+			continue
+		}
+		if attrKey == "" && attrBase != "" && strings.EqualFold(cfgBase, attrBase) {
+			return entry
+		}
+	}
+	return nil
+}
+
+func (s *Service) resolveConfigInteractionsKey(auth *coreauth.Auth) *config.GeminiKey {
+	if auth == nil || s.cfg == nil {
+		return nil
+	}
+	if entry := configEntryForAuthIndex(auth, s.cfg.InteractionsKey); entry != nil {
+		if configGeminiKeyMatchesAuth(entry, auth) {
+			return entry
+		}
+	}
+	var attrKey, attrBase string
+	if auth.Attributes != nil {
+		attrKey = strings.TrimSpace(auth.Attributes["api_key"])
+		attrBase = strings.TrimSpace(auth.Attributes["base_url"])
+	}
+	for i := range s.cfg.InteractionsKey {
+		entry := &s.cfg.InteractionsKey[i]
 		cfgKey := strings.TrimSpace(entry.APIKey)
 		cfgBase := strings.TrimSpace(entry.BaseURL)
 		if attrKey != "" && strings.EqualFold(cfgKey, attrKey) {
@@ -1777,7 +1836,10 @@ func (s *Service) oauthExcludedModels(provider, authKind string) []string {
 	authKindKey := strings.ToLower(strings.TrimSpace(authKind))
 	providerKey := strings.ToLower(strings.TrimSpace(provider))
 	if authKindKey == "apikey" {
-		return nil
+		switch providerKey {
+		case "claude", "codex", "gemini", "gemini-interactions", "gemini-cli", "vertex", "aistudio", "antigravity", "kimi", "xai", "devin":
+			return nil
+		}
 	}
 	return cfg.OAuthExcludedModels[providerKey]
 }
@@ -1993,7 +2055,32 @@ func buildVertexCompatConfigModels(entry *config.VertexCompatKey) []*ModelInfo {
 	if entry == nil {
 		return nil
 	}
-	return buildConfigModels(entry.Models, "google", "vertex")
+	models := buildConfigModels(entry.Models, "google", "vertex")
+	if len(models) == 0 {
+		return nil
+	}
+	byAlias := make(map[string]*ModelInfo, len(models))
+	for _, model := range models {
+		byAlias[strings.ToLower(strings.TrimSpace(model.ID))] = model
+	}
+	for i := range entry.Models {
+		configured := entry.Models[i]
+		alias := strings.TrimSpace(configured.Alias)
+		if alias == "" {
+			alias = strings.TrimSpace(configured.Name)
+		}
+		model := byAlias[strings.ToLower(alias)]
+		if model == nil {
+			continue
+		}
+		if displayName := strings.TrimSpace(configured.DisplayName); displayName != "" {
+			model.DisplayName = displayName
+		}
+		if configured.Thinking != nil {
+			model.Thinking = configured.Thinking
+		}
+	}
+	return models
 }
 
 func buildClaudeConfigModels(entry *config.ClaudeKey) []*ModelInfo {
@@ -2040,17 +2127,130 @@ func rewriteModelInfoName(name, oldID, newID string) string {
 }
 
 func applyOAuthModelAlias(cfg *config.Config, provider, authKind string, models []*ModelInfo) []*ModelInfo {
-	if cfg == nil || len(models) == 0 {
+	return applyOAuthModelAliasForAuth(cfg, provider, authKind, nil, models)
+}
+
+func applyOAuthModelAliasForAuth(cfg *config.Config, provider, authKind string, attributes map[string]string, models []*ModelInfo) []*ModelInfo {
+	if len(models) == 0 {
 		return models
 	}
 	channel := coreauth.OAuthModelAliasChannel(provider, authKind)
-	if channel == "" || len(cfg.OAuthModelAlias) == 0 {
-		return models
-	}
-	aliases := cfg.OAuthModelAlias[channel]
+	aliases := mergedOAuthModelAliasesForAuth(cfg, provider, authKind, channel, attributes)
 	if len(aliases) == 0 {
 		return models
 	}
+	return applyOAuthModelAliasEntries(aliases, models)
+}
+
+func mergedOAuthModelAliasesForAuth(cfg *config.Config, provider, authKind, channel string, attributes map[string]string) []config.OAuthModelAlias {
+	perAuth := coreauth.OAuthModelAliasesFromAttributes(attributes)
+	var global []config.OAuthModelAlias
+	if cfg != nil && channel != "" {
+		global = cfg.OAuthModelAlias[channel]
+	}
+	shared := sharedOAuthModelAliasesForExternalProvider(cfg, provider, authKind, channel)
+	out := make([]config.OAuthModelAlias, 0, len(perAuth)+len(global)+len(shared))
+	seenAlias := make(map[string]struct{}, len(perAuth)+len(global)+len(shared))
+	add := func(entries []config.OAuthModelAlias) {
+		for _, entry := range entries {
+			alias := strings.TrimSpace(entry.Alias)
+			if alias == "" {
+				continue
+			}
+			key := strings.ToLower(alias)
+			if _, exists := seenAlias[key]; exists {
+				continue
+			}
+			seenAlias[key] = struct{}{}
+			out = append(out, entry)
+		}
+	}
+	add(perAuth)
+	add(global)
+	add(shared)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sharedOAuthModelAliasesForExternalProvider(cfg *config.Config, provider, authKind, excludeChannel string) []config.OAuthModelAlias {
+	if cfg == nil || len(cfg.OAuthModelAlias) == 0 {
+		return nil
+	}
+	providerKey := strings.ToLower(strings.TrimSpace(provider))
+	switch providerKey {
+	case "claude", "codex", "gemini", "gemini-interactions", "gemini-cli", "vertex", "aistudio", "antigravity", "kimi", "xai", "devin":
+		return nil
+	}
+	if strings.ToLower(strings.TrimSpace(authKind)) != "apikey" && strings.ToLower(strings.TrimSpace(authKind)) != "api_key" {
+		return nil
+	}
+
+	excludeChannel = strings.ToLower(strings.TrimSpace(excludeChannel))
+	channels := make([]string, 0, len(cfg.OAuthModelAlias))
+	for rawChannel := range cfg.OAuthModelAlias {
+		channel := strings.ToLower(strings.TrimSpace(rawChannel))
+		if channel == "" || channel == excludeChannel {
+			continue
+		}
+		channels = append(channels, channel)
+	}
+	sort.Strings(channels)
+
+	type aliasChoice struct {
+		entry    config.OAuthModelAlias
+		conflict bool
+	}
+	choices := make(map[string]aliasChoice)
+	order := make([]string, 0)
+	for _, channel := range channels {
+		for _, entry := range cfg.OAuthModelAlias[channel] {
+			entry.Name = strings.TrimSpace(entry.Name)
+			entry.Alias = strings.TrimSpace(entry.Alias)
+			if entry.Name == "" || entry.Alias == "" {
+				continue
+			}
+			key := strings.ToLower(entry.Alias)
+			existing, ok := choices[key]
+			if !ok {
+				choices[key] = aliasChoice{entry: entry}
+				order = append(order, key)
+				continue
+			}
+			if existing.conflict {
+				continue
+			}
+			if !strings.EqualFold(existing.entry.Name, entry.Name) || !sameReasoningEffortMap(existing.entry.ReasoningEffort, entry.ReasoningEffort) {
+				existing.conflict = true
+				choices[key] = existing
+			}
+		}
+	}
+
+	out := make([]config.OAuthModelAlias, 0, len(order))
+	for _, key := range order {
+		choice := choices[key]
+		if !choice.conflict {
+			out = append(out, choice.entry)
+		}
+	}
+	return out
+}
+
+func sameReasoningEffortMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if b[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func applyOAuthModelAliasEntries(aliases []config.OAuthModelAlias, models []*ModelInfo) []*ModelInfo {
 
 	type aliasEntry struct {
 		alias string
@@ -2176,110 +2376,6 @@ func applyOAuthModelAlias(cfg *config.Config, provider, authKind string, models 
 			seen[key] = struct{}{}
 			out = append(out, model)
 		}
-	}
-	return out
-}
-
-func applyGlobalModelAliases(rules []config.ModelAlias, sourceModels, currentModels []*ModelInfo) []*ModelInfo {
-	if len(rules) == 0 || len(sourceModels) == 0 {
-		return currentModels
-	}
-
-	type aliasEntry struct {
-		alias       string
-		model       *ModelInfo
-		matchedByID bool
-	}
-
-	entries := make([]aliasEntry, 0, len(rules))
-	globalAliases := make(map[string]struct{}, len(rules))
-	replacedTargets := make(map[string]struct{}, len(rules))
-	for _, rule := range rules {
-		name := strings.TrimSpace(rule.Name)
-		alias := strings.TrimSpace(rule.Alias)
-		if name == "" || alias == "" || strings.EqualFold(name, alias) {
-			continue
-		}
-		aliasKey := strings.ToLower(alias)
-		if _, exists := globalAliases[aliasKey]; exists {
-			continue
-		}
-		globalAliases[aliasKey] = struct{}{}
-
-		var matched *ModelInfo
-		matchedByID := false
-		for _, model := range sourceModels {
-			if model != nil && strings.EqualFold(strings.TrimSpace(model.ID), name) {
-				matched = model
-				matchedByID = true
-				break
-			}
-		}
-		if matched == nil {
-			for _, model := range sourceModels {
-				if model != nil && strings.EqualFold(strings.TrimSpace(model.Name), name) {
-					matched = model
-					break
-				}
-			}
-		}
-		entries = append(entries, aliasEntry{
-			alias:       alias,
-			model:       matched,
-			matchedByID: matchedByID,
-		})
-		// A replacement removes the original upstream ID from the catalog.
-		// User-defined entries with a different ID are provider-specific aliases
-		// and remain available as legacy fallbacks.
-		if matched != nil && !rule.Fork && (matchedByID || !matched.UserDefined) {
-			replacedTargets[strings.ToLower(strings.TrimSpace(matched.ID))] = struct{}{}
-		}
-	}
-	if len(globalAliases) == 0 {
-		return currentModels
-	}
-
-	out := make([]*ModelInfo, 0, len(currentModels)+len(entries))
-	seen := make(map[string]struct{}, len(currentModels)+len(entries))
-	for _, model := range currentModels {
-		if model == nil {
-			continue
-		}
-		id := strings.TrimSpace(model.ID)
-		if id == "" {
-			continue
-		}
-		key := strings.ToLower(id)
-		// A global alias with the same client-facing ID takes precedence over
-		// any provider-specific model entry.
-		if _, shadowed := globalAliases[key]; shadowed {
-			continue
-		}
-		if _, replaced := replacedTargets[key]; replaced {
-			continue
-		}
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, model)
-	}
-
-	for _, entry := range entries {
-		if entry.model == nil {
-			continue
-		}
-		key := strings.ToLower(entry.alias)
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		clone := *entry.model
-		clone.ID = entry.alias
-		if entry.matchedByID && clone.Name != "" {
-			clone.Name = rewriteModelInfoName(clone.Name, strings.TrimSpace(entry.model.ID), entry.alias)
-		}
-		out = append(out, &clone)
 	}
 	return out
 }

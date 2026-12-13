@@ -113,6 +113,10 @@ type codexWebsocketSession struct {
 
 	reqMu sync.Mutex
 
+	effortMu            sync.Mutex
+	responseEfforts     map[string]string
+	responseEffortOrder []string
+
 	connMu sync.Mutex
 	conn   *websocket.Conn
 	wsURL  string
@@ -399,6 +403,62 @@ func (s *codexWebsocketSession) rememberCompletedResponse(eventData []byte) {
 	}
 	s.lastResponseOutput = []byte("[]")
 	s.lastResponseItems = make([][]byte, 0)
+}
+
+const codexWebsocketResponseEffortLimit = 64
+
+func (s *codexWebsocketSession) responseReasoningEffort(responseID string) string {
+	if s == nil {
+		return ""
+	}
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		return ""
+	}
+	s.effortMu.Lock()
+	defer s.effortMu.Unlock()
+	return s.responseEfforts[responseID]
+}
+
+func (s *codexWebsocketSession) rememberResponseReasoningEffort(eventData []byte, effort string) {
+	if s == nil {
+		return
+	}
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return
+	}
+	responseID := strings.TrimSpace(gjson.GetBytes(eventData, "response.id").String())
+	if responseID == "" {
+		responseID = strings.TrimSpace(gjson.GetBytes(eventData, "id").String())
+	}
+	if responseID == "" {
+		return
+	}
+	s.effortMu.Lock()
+	defer s.effortMu.Unlock()
+	if s.responseEfforts == nil {
+		s.responseEfforts = make(map[string]string)
+	}
+	if _, exists := s.responseEfforts[responseID]; !exists {
+		s.responseEffortOrder = append(s.responseEffortOrder, responseID)
+	}
+	s.responseEfforts[responseID] = effort
+	for len(s.responseEffortOrder) > codexWebsocketResponseEffortLimit {
+		oldest := s.responseEffortOrder[0]
+		s.responseEffortOrder = s.responseEffortOrder[1:]
+		delete(s.responseEfforts, oldest)
+	}
+}
+
+func (s *codexWebsocketSession) clearResponseReasoningEfforts() {
+	if s == nil {
+		return
+	}
+	s.effortMu.Lock()
+	defer s.effortMu.Unlock()
+	clear(s.responseEfforts)
+	s.responseEffortOrder = nil
 }
 
 func (s *codexWebsocketSession) clearIncrementalState() {
@@ -720,6 +780,25 @@ func (s *codexWebsocketSession) upstreamDisconnectChan() <-chan error {
 	return s.upstreamDisconnectCh
 }
 
+func codexWebsocketExplicitReasoningEffort(payload []byte, fromFormat string, req cliproxyexecutor.Request, deferred codexDeferredReasoningEffort) string {
+	if deferred.force && strings.TrimSpace(deferred.effort) != "" {
+		return strings.TrimSpace(deferred.effort)
+	}
+	return thinking.ExtractReasoningEffort(payload, fromFormat, req.Model)
+}
+
+func codexWebsocketResolveUsageEffort(reporter *helps.UsageReporter, sess *codexWebsocketSession, requestBody []byte, explicitEffort string, fallbackEffort string) string {
+	effort := strings.TrimSpace(explicitEffort)
+	if effort == "" && sess != nil {
+		effort = sess.responseReasoningEffort(gjson.GetBytes(requestBody, "previous_response_id").String())
+	}
+	if effort == "" {
+		effort = strings.TrimSpace(fallbackEffort)
+	}
+	reporter.SetReasoningEffort(effort)
+	return effort
+}
+
 func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -750,6 +829,8 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	}
 	originalPayload := originalPayloadSource
 	body, originalTranslated, _ := codexTranslateRequestWithOriginalBorrowed(e.cfg, ctx, from, to, baseModel, req.Payload, originalPayload, false, opts.Headers)
+	sessionInstructionKey := codexSessionInstructionKey(ctx, from, req, opts, body)
+	body = applyCodexSessionInstructionBaseline(body, sessionInstructionKey)
 
 	var deferredReasoning codexDeferredReasoningEffort
 	body, deferredReasoning, err = applyCodexThinkingWithInstructionsDeferred(body, req, from.String(), to.String(), e.Identifier())
@@ -757,9 +838,11 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		return resp, err
 	}
 	ctx = contextWithCodexDeferredReasoningEffort(ctx, deferredReasoning)
+	explicitUsageEffort := codexWebsocketExplicitReasoningEffort(originalPayloadSource, from.String(), req, deferredReasoning)
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	body = helps.ApplyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+	rememberCodexSessionInstructions(body, sessionInstructionKey)
 	body = normalizeCodexInstructions(body)
 	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
@@ -783,6 +866,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	authID := prepared.authID
 	executionSessionID := prepared.executionSessionID
 	sess := prepared.sess
+	effectiveUsageEffort := codexWebsocketResolveUsageEffort(reporter, sess, body, explicitUsageEffort, thinking.ExtractTranslatedReasoningEffort(body, "codex"))
 	attempt := e.connectPreparedCodexWebsocket(ctx, auth, prepared)
 	if attempt.err != nil {
 		if attempt.upgradeRequired() {
@@ -846,7 +930,6 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	previousResponseRetryUsed := false
 	encryptedContentRetryUsed := false
 	emittedPayload := false
-	readRetryUsed := false
 readLoop:
 	for {
 		if ctx != nil && ctx.Err() != nil {
@@ -855,19 +938,6 @@ readLoop:
 		msgType, payload, _, errRead := readCodexWebsocketMessage(ctx, sess, conn, readCh)
 		if errRead != nil {
 			mappedErr := mapCodexWebsocketReadError(errRead)
-			if sess != nil && !readRetryUsed && (ctx == nil || ctx.Err() == nil) && !isCodexWebsocketMessageTooBigError(errRead) {
-				readRetryUsed = true
-				connRetry, wsReqBodyRetry, errRetry := e.retrySessionWebsocketRequestWithReason(ctx, auth, sess, conn, &readCh, authID, wsURL, wsHeaders, wsReqLog, wsReqBody, "read_error", mappedErr)
-				if errRetry == nil {
-					conn = connRetry
-					wsReqBody = wsReqBodyRetry
-					streamState = newCodexStreamCompletionState()
-					continue readLoop
-				}
-				sess.clearIncrementalState()
-				helps.RecordAPIWebsocketError(ctx, e.cfg, "read_retry", errRetry)
-				return resp, errRetry
-			}
 			if sess != nil {
 				sess.clearIncrementalState()
 				e.invalidateUpstreamConn(sess, conn, "read_error", mappedErr)
@@ -1041,6 +1111,10 @@ readLoop:
 			}
 			if eventType == codexEventCompleted {
 				reporter.SetCodexResponseMetadata(codexServerModelFromResponseData(payload), false)
+				effectiveUsageEffort = codexWebsocketResolveUsageEffort(reporter, sess, wsReqBody, explicitUsageEffort, thinking.ExtractTranslatedReasoningEffort(wsReqBody, "codex"))
+				if sess != nil {
+					sess.rememberResponseReasoningEffort(payload, effectiveUsageEffort)
+				}
 				if detail, ok := helps.ParseCodexUsage(payload); ok {
 					reporter.Publish(ctx, detail)
 				}
@@ -1092,6 +1166,8 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 	originalPayload := originalPayloadSource
 	body, originalTranslated, _ := codexTranslateRequestWithOriginalBorrowed(e.cfg, ctx, from, to, baseModel, req.Payload, originalPayload, true, opts.Headers)
+	sessionInstructionKey := codexSessionInstructionKey(ctx, from, req, opts, body)
+	body = applyCodexSessionInstructionBaseline(body, sessionInstructionKey)
 
 	var deferredReasoning codexDeferredReasoningEffort
 	body, deferredReasoning, err = applyCodexThinkingWithInstructionsDeferred(body, req, from.String(), to.String(), e.Identifier())
@@ -1099,9 +1175,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return nil, err
 	}
 	ctx = contextWithCodexDeferredReasoningEffort(ctx, deferredReasoning)
+	explicitUsageEffort := codexWebsocketExplicitReasoningEffort(originalPayloadSource, from.String(), req, deferredReasoning)
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	body = helps.ApplyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", body, originalTranslated, requestedModel)
+	rememberCodexSessionInstructions(body, sessionInstructionKey)
 	body = normalizeCodexInstructions(body)
 	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
 		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
@@ -1124,6 +1202,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	authID := prepared.authID
 	executionSessionID := prepared.executionSessionID
 	sess := prepared.sess
+	effectiveUsageEffort := codexWebsocketResolveUsageEffort(reporter, sess, body, explicitUsageEffort, thinking.ExtractTranslatedReasoningEffort(body, "codex"))
 	attempt := e.connectPreparedCodexWebsocket(ctx, auth, prepared)
 	if attempt.err != nil {
 		if attempt.upgradeRequired() {
@@ -1216,7 +1295,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		emittedPayload := false
 		previousResponseRetryUsed := false
 		encryptedContentRetryUsed := false
-		readRetryUsed := false
 	streamReadLoop:
 		for {
 			if ctx != nil && ctx.Err() != nil {
@@ -1234,23 +1312,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					return
 				}
 				mappedErr := mapCodexWebsocketReadError(errRead)
-				if sess != nil && !readRetryUsed && !emittedPayload && !isCodexWebsocketMessageTooBigError(errRead) {
-					readRetryUsed = true
-					connRetry, wsReqBodyRetry, errRetry := e.retrySessionWebsocketRequestWithReason(ctx, auth, sess, conn, &readCh, authID, wsURL, wsHeaders, wsReqLog, wsReqBody, "read_error", mappedErr)
-					if errRetry == nil {
-						conn = connRetry
-						wsReqBody = wsReqBodyRetry
-						streamState = newCodexStreamCompletionState()
-						continue
-					}
-					terminateReason = "read_retry_error"
-					terminateErr = errRetry
-					sess.clearIncrementalState()
-					helps.RecordAPIWebsocketError(ctx, e.cfg, "read_retry", errRetry)
-					reporter.PublishFailureWithError(ctx, errRetry)
-					_ = send(cliproxyexecutor.StreamChunk{Err: errRetry})
-					return
-				}
 				terminateReason = "read_error"
 				terminateErr = mappedErr
 				if sess != nil {
@@ -1454,6 +1515,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType == codexEventCompleted || eventType == "response.done" || eventType == "response.incomplete" {
 					reporter.SetCodexResponseMetadata(codexServerModelFromResponseData(payload), false)
+					effectiveUsageEffort = codexWebsocketResolveUsageEffort(reporter, sess, wsReqBody, explicitUsageEffort, thinking.ExtractTranslatedReasoningEffort(wsReqBody, "codex"))
+					if sess != nil {
+						sess.rememberResponseReasoningEffort(payload, effectiveUsageEffort)
+					}
 					if detail, ok := helps.ParseCodexUsage(payload); ok {
 						reporter.Publish(ctx, detail)
 					}
@@ -1531,7 +1596,6 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketRequest(
 	body, wsHeaders, promptCacheID := e.applyCodexPromptCacheHeaders(ctx, opts.SourceFormat, executionSessionID, req, body)
 	codexApplyRequestScopedRemoteCompactionV2(wsHeaders, requestRemoteCompactionV2)
 	codexApplyForcedUpstreamSessionHeaders(ctx, wsHeaders)
-	responsesAPIClientMetadata := codexResponsesAPIClientMetadataFromBody(body)
 	explicitTurnMetadata := ""
 	if codexForcedUpstreamSessionID(ctx) == "" {
 		explicitTurnMetadata = codexExplicitWebsocketTurnMetadata(ctx, body)
@@ -1548,15 +1612,13 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketRequest(
 	// See the HTTP path: normal header preparation accepts caller aliases, so
 	// restore a forced session only after that normalization is complete.
 	codexApplyForcedUpstreamSessionHeaders(ctx, wsHeaders)
-	codexApplyModelHeaderOverrides(wsHeaders, baseModel)
 	codexApplyResponsesLiteHeader(wsHeaders, baseModel, auth)
 	codexApplyRoutingHintHeader(wsHeaders, auth, body)
-	codexMergeResponsesAPIClientMetadataIntoTurnMetadataHeader(wsHeaders, responsesAPIClientMetadata)
 	turnStateScope := trimHeaderValue(wsHeaders, codexHeaderTurnMetadata)
 	if explicitTurnMetadata != "" {
 		turnStateScope = explicitTurnMetadata
 	}
-	body = codexApplyWebsocketClientMetadataWithResponseCreateTypeAndPromptCacheKey(ctx, body, wsHeaders, auth, e.cfg, strconv.FormatInt(time.Now().UnixMilli(), 10), promptCacheID)
+	body = codexSetPromptCacheKey(body, promptCacheID)
 	wsHeaders.Del("Traceparent")
 	wsHeaders.Del("Tracestate")
 
@@ -3364,83 +3426,73 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 
 func applyCodexWebsocketHeadersForRequestKind(ctx context.Context, headers http.Header, auth *cliproxyauth.Auth, token string, cfg *config.Config, requestKind string) http.Header {
 	if headers == nil {
-		headers = make(http.Header, codexRequestHeaderInitialCapacity)
+		headers = make(http.Header)
 	}
-	ginHeaders := codexGinHeadersFromContext(ctx)
-	requestRemoteCompactionV2 := codexRequestRemoteCompactionV2Enabled(headers, ginHeaders)
-	authorization := codexAuthorizationHeaderValue(auth, token)
-	if authorization != "" {
-		codexSetSingleHeaderValue(headers, "Authorization", authorization)
+	if authorization := codexAuthorizationHeaderValue(auth, token); authorization != "" {
+		headers.Set("Authorization", authorization)
 	} else {
 		headers.Del("Authorization")
 	}
-
-	codexPinClientProfileFromFirstRequest(ctx, auth, headers, ginHeaders, cfg)
-	codexPreparePinnedClientProfileHeaders(headers, auth)
-	profileHeaders := codexClientProfileSourceHeaders(auth, ginHeaders)
-	cfgUserAgent, cfgBetaFeatures := codexHeaderDefaults(cfg, auth)
-	ensureHeaderWithPriority(headers, profileHeaders, "X-Codex-Beta-Features", cfgBetaFeatures, "")
-	codexEnsureHeader(headers, profileHeaders, codexWireHeaderResponsesAPIIncludeTimingMetrics, "")
-	if codexIncludeTimingMetrics(cfg) {
-		codexSetSingleHeaderValue(headers, codexWireHeaderResponsesAPIIncludeTimingMetrics, "true")
-	}
-	codexEnsureVersionHeader(headers, profileHeaders)
-	codexEnsureHeader(headers, profileHeaders, codexWireHeaderOpenAISubagent, "")
-	codexEnsureHeader(headers, profileHeaders, codexWireHeaderOAIAttestation, "")
-	codexEnsureHeader(headers, ginHeaders, codexHeaderOpenAIOrganization, "")
-	codexEnsureHeader(headers, ginHeaders, codexHeaderOpenAIProject, "")
-
-	codexSetSingleHeaderValue(headers, codexWireHeaderOpenAIBeta, codexResponsesWebsocketBetaHeaderValue)
-	identity := codexIdentity(headers, profileHeaders, auth, cfgUserAgent, cfg)
-	codexSetSingleHeaderValue(headers, "User-Agent", identity.userAgent)
-	sessionID := codexEnsureSessionHeaders(headers, ginHeaders, auth, codexSessionHeaderOptions{
-		includeRequestID: true,
-	})
-	codexEnsureResponsesIdentityHeaders(headers, ginHeaders)
-	installationID := codexResolvedInstallationID(headers, ginHeaders, auth, cfg)
-	codexEnsureTurnMetadataHeader(headers, ginHeaders, codexTurnMetadataDefaults{
-		installationID: installationID,
-		requestKind:    strings.TrimSpace(requestKind),
-		sessionID:      sessionID,
-		threadID:       codexThreadIdentityHeaderValue(headers),
-		turnID:         uuid.NewString(),
-		sandbox:        codexDefaultSandboxTag,
-		windowID:       trimHeaderValue(headers, codexHeaderWindowID),
-		contextID:      codexContextWindowID(trimHeaderValue(headers, codexHeaderWindowID)),
-	})
-	codexEnsureHeader(headers, ginHeaders, codexHeaderTurnState, "")
-	codexEnsureHeader(headers, ginHeaders, codexHeaderInferenceCallID, "")
-	codexSetOriginatorHeader(headers, identity.originator)
-	apiKeyAuth := codexIsAPIKeyAuth(auth)
-	if accountID := codexAccountID(auth, apiKeyAuth); accountID != "" {
-		codexSetHeaderCasePreserved(headers, codexHeaderChatGPTAccountID, accountID)
-	}
-	codexEnsureFedramp(headers, profileHeaders, auth, apiKeyAuth)
-
-	if codexApplyCustomHeadersFromAuth(&http.Request{Header: headers}, auth) {
-		codexEnsureVersionHeader(headers, nil)
-		if cfgUserAgent != "" {
-			codexSetSingleHeaderValue(headers, "User-Agent", cfgUserAgent)
+	source := codexGinHeadersFromContext(ctx)
+	userAgent, betaFeatures := codexHeaderDefaults(cfg, auth)
+	if headerValueCaseInsensitive(headers, "X-Codex-Beta-Features") == "" {
+		if value := headerValueCaseInsensitive(source, "X-Codex-Beta-Features"); value != "" {
+			codexSetSingleHeaderValue(headers, "X-Codex-Beta-Features", value)
+		} else if strings.TrimSpace(betaFeatures) != "" {
+			codexSetSingleHeaderValue(headers, "X-Codex-Beta-Features", betaFeatures)
 		}
 	}
-	if codexIsAgentIdentityAuth(auth) && authorization != "" {
-		codexSetSingleHeaderValue(headers, "Authorization", authorization)
+	for _, key := range []string{"X-Codex-Turn-State", "X-Codex-Turn-Metadata", "X-Client-Request-Id", "X-Responsesapi-Include-Timing-Metrics", "Version", codexWireHeaderOpenAIInternalCodexResponsesLite} {
+		misc.EnsureHeader(headers, source, key, "")
 	}
-	codexApplyResidencyHeader(headers, profileHeaders, cfg)
-	codexApplyRequestScopedRemoteCompactionV2(headers, requestRemoteCompactionV2)
+	ensureMultiValueHeader(headers, source, "X-Codex-Exclude")
+	ensureMultiValueHeader(headers, source, "X-Codex-Exclude-Stream-Fields")
+	if codexIsAPIKeyAuth(auth) {
+		ensureHeaderWithPriority(headers, source, "User-Agent", "", "")
+	} else {
+		ensureHeaderWithConfigPrecedence(headers, source, "User-Agent", userAgent, codexUserAgent)
+	}
+	beta := firstNonEmptyHeaderValue(headers, source, "OpenAI-Beta")
+	if beta == "" || !strings.Contains(beta, "responses_websockets=") {
+		beta = codexResponsesWebsocketBetaHeaderValue
+	}
+	headers.Set("OpenAI-Beta", beta)
+	sessionID := codexSessionIdentityHeaderValue(source)
+	if sessionID == "" {
+		sessionID = codexSessionIdentityHeaderValue(headers)
+	}
+	if sessionID == "" && strings.Contains(headers.Get("User-Agent"), "Mac OS") {
+		sessionID = uuid.NewString()
+	}
+	if sessionID != "" {
+		codexSetHeaderCasePreserved(headers, "session_id", sessionID)
+	}
+	headers.Del("Session-Id")
+	for _, key := range []string{"Thread-Id", "X-Codex-Window-Id", "X-Codex-Routing-Hint"} {
+		misc.EnsureHeader(headers, source, key, "")
+	}
+	if originator := strings.TrimSpace(source.Get("Originator")); originator != "" {
+		headers.Set("Originator", originator)
+	} else if !codexIsAPIKeyAuth(auth) {
+		headers.Set("Originator", codexOriginator)
+	}
+	if accountID := codexAccountID(auth, codexIsAPIKeyAuth(auth)); accountID != "" {
+		codexSetHeaderCasePreserved(headers, codexHeaderChatGPTAccountID, accountID)
+	}
+	codexApplyCustomHeadersFromAuth((&http.Request{Header: headers}).WithContext(ctx), auth)
+	if codexIsAgentIdentityAuth(auth) {
+		if authorization := codexAuthorizationHeaderValue(auth, token); authorization != "" {
+			headers.Set("Authorization", authorization)
+		}
+	}
 	return headers
 }
 
 func codexHeaderDefaults(cfg *config.Config, auth *cliproxyauth.Auth) (string, string) {
-	if cfg == nil {
+	if cfg == nil || auth == nil || codexIsAPIKeyAuth(auth) {
 		return "", ""
 	}
-	userAgent := strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent)
-	return userAgent, strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
-}
-
-func codexIncludeTimingMetrics(cfg *config.Config) bool {
-	return cfg != nil && cfg.CodexHeaderDefaults.IncludeTimingMetrics != nil && *cfg.CodexHeaderDefaults.IncludeTimingMetrics
+	return strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent), strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
 }
 
 func ensureHeaderWithPriority(target http.Header, source http.Header, key, configValue, fallbackValue string) {
@@ -3666,6 +3718,7 @@ func (e *CodexWebsocketsExecutor) resetSessionForReuseKey(sess *codexWebsocketSe
 	sess.turnState.Store("")
 	sess.turnStateScope.Store("")
 	sess.clearIncrementalState()
+	sess.clearResponseReasoningEfforts()
 
 	if conn == nil {
 		return

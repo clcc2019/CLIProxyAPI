@@ -80,7 +80,7 @@ func collectCodexResponseAggregateWithIdleTimeout(body io.Reader, captureBody bo
 		if !ok {
 			return nil
 		}
-		eventType := codexEventType(eventData)
+		eventData, eventType := normalizeCodexWebsocketCompletion(eventData)
 		terminalStreamErr := false
 		if terminalErr, ok := parseCodexStreamTerminalError(eventType, eventData); ok {
 			result.errorStatus = terminalErr.code

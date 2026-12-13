@@ -8,7 +8,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
 )
 
-func TestCodexUseWebsocketTransportPrefersUpstreamWebsocket(t *testing.T) {
+func TestCodexUseWebsocketTransportRequiresDownstreamWebsocket(t *testing.T) {
 	wsAuth := &cliproxyauth.Auth{Attributes: map[string]string{"websockets": "true"}}
 	httpAuth := &cliproxyauth.Auth{}
 
@@ -19,7 +19,7 @@ func TestCodexUseWebsocketTransportPrefersUpstreamWebsocket(t *testing.T) {
 		want bool
 	}{
 		{name: "http default", ctx: context.Background(), auth: wsAuth, want: false},
-		{name: "prefer upstream websocket", ctx: cliproxyexecutor.WithPreferUpstreamWebsocket(context.Background()), auth: wsAuth, want: true},
+		{name: "prefer upstream websocket", ctx: cliproxyexecutor.WithPreferUpstreamWebsocket(context.Background()), auth: wsAuth, want: false},
 		{name: "downstream websocket implies preference", ctx: cliproxyexecutor.WithDownstreamWebsocket(context.Background()), auth: wsAuth, want: true},
 		{name: "missing websocket auth", ctx: cliproxyexecutor.WithPreferUpstreamWebsocket(context.Background()), auth: httpAuth, want: false},
 	}
@@ -42,7 +42,7 @@ func TestCodexUseWebsocketTransportDisablesCustomAzureAPIKeyUpstream(t *testing.
 			"base_url":   "https://example.services.ai.azure.com/openai/v1",
 		},
 	}
-	ctx := cliproxyexecutor.WithPreferUpstreamWebsocket(context.Background())
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
 	if got := codexUseWebsocketTransport(ctx, auth); got {
 		t.Fatal("Azure codex-api-key upstream should use HTTP even when websockets=true")
 	}
@@ -60,11 +60,21 @@ func TestCodexWebsocketUpstreamSupportedAllowsChatGPTOAuth(t *testing.T) {
 }
 
 func TestCodexUseWebsocketTransportHonorsAzureProviderForCustomDomains(t *testing.T) {
-	ctx := cliproxyexecutor.WithPreferUpstreamWebsocket(context.Background())
+	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
 	for _, baseURL := range []string{"", "https://gateway.example.test/openai/v1"} {
 		auth := &cliproxyauth.Auth{Provider: "azure", Attributes: map[string]string{"websockets": "true", "base_url": baseURL}, Metadata: map[string]any{"access_token": "azure-token"}}
 		if codexUseWebsocketTransport(ctx, auth) {
 			t.Fatalf("Azure provider attempted websocket transport for %q", baseURL)
 		}
+	}
+}
+
+func TestCodexUseWebsocketTransportHonorsCustomUpstreamOptIn(t *testing.T) {
+	auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "test", "base_url": "https://gateway.example.test/v1", "websockets": "true"}}
+	if !codexUseWebsocketTransport(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), auth) {
+		t.Fatal("custom upstream must honor explicit websocket opt-in")
+	}
+	if codexUseWebsocketTransport(context.Background(), auth) {
+		t.Fatal("SSE must still use HTTP for a websocket-enabled custom upstream")
 	}
 }

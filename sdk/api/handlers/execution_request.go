@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 type executionRequestMode struct {
 	stream          bool
 	allowImageModel bool
+	forcedProvider  string
 }
 
 type preparedExecutionRequest struct {
@@ -31,13 +33,27 @@ func (h *BaseAPIHandler) prepareExecutionRequest(ctx context.Context, handlerTyp
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if mode.stream && !mode.allowImageModel && strings.TrimSpace(alt) != "responses/compact" {
-		ctx = coreexecutor.WithPreferUpstreamWebsocket(ctx)
-	}
 
-	providers, normalizedModel, errMsg := h.getRequestDetailsWithOptions(modelName, mode.allowImageModel)
-	if errMsg != nil {
-		return preparedExecutionRequest{}, errMsg
+	forced := strings.ToLower(strings.TrimSpace(mode.forcedProvider))
+	providers := []string(nil)
+	normalizedModel := strings.TrimSpace(modelName)
+	if forced != "" {
+		// Forced-provider calls can use an internal auth-selection model that is
+		// not exposed in the public model catalog (for example Interactions agents).
+		providers = []string{forced}
+	} else {
+		var errMsg *interfaces.ErrorMessage
+		providers, normalizedModel, errMsg = h.getRequestDetailsWithOptions(modelName, mode.allowImageModel)
+		if errMsg != nil {
+			return preparedExecutionRequest{}, errMsg
+		}
+		providers = adjustProvidersForEntryProtocol(handlerType, providers)
+		if len(providers) == 0 {
+			return preparedExecutionRequest{}, &interfaces.ErrorMessage{
+				StatusCode: http.StatusServiceUnavailable,
+				Error:      fmt.Errorf("no compatible provider is available for model %s on the %s protocol", normalizedModel, handlerType),
+			}
+		}
 	}
 	if !clientModelAllowedForContext(ctx, normalizedModel) {
 		return preparedExecutionRequest{}, clientModelAccessError(normalizedModel)
@@ -122,6 +138,40 @@ func (h *BaseAPIHandler) prepareExecutionRequest(ctx context.Context, handlerTyp
 		},
 		passthroughHeaders: passthroughHeaders,
 	}, nil
+}
+
+func adjustProvidersForEntryProtocol(handlerType string, providers []string) []string {
+	if len(providers) == 0 {
+		return providers
+	}
+	handlerType = strings.ToLower(strings.TrimSpace(handlerType))
+	if handlerType == "interactions" {
+		for i, provider := range providers {
+			if strings.EqualFold(strings.TrimSpace(provider), "gemini-interactions") {
+				if i == 0 {
+					return providers
+				}
+				out := make([]string, 0, len(providers))
+				out = append(out, providers[i])
+				out = append(out, providers[:i]...)
+				out = append(out, providers[i+1:]...)
+				return out
+			}
+		}
+		return providers
+	}
+	switch handlerType {
+	case "openai", "openai-response", "claude", "gemini":
+		return providers
+	}
+	out := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		if strings.EqualFold(strings.TrimSpace(provider), "gemini-interactions") {
+			continue
+		}
+		out = append(out, provider)
+	}
+	return out
 }
 
 func extractParentSessionID(raw []byte) string {

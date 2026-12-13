@@ -1405,12 +1405,93 @@ func normalizeCodexFinalUpstreamFunctionTool(tool gjson.Result) ([]byte, bool) {
 	if strict := tool.Get("strict"); !strict.Exists() || strict.Type == gjson.Null {
 		raw = codexSetRawJSONIfDifferent(raw, strict, "strict", []byte("false"))
 	}
+	if parameters := gjson.GetBytes(raw, "parameters"); parameters.IsObject() {
+		if normalized, changed := codexStripUnsupportedToolSchemaKeywords([]byte(parameters.Raw)); changed {
+			raw = codexSetRawJSONIfDifferent(raw, parameters, "parameters", normalized)
+		}
+	}
 	raw = codexNormalizeFunctionToolDeferLoading(raw)
 	raw = codexDeleteJSONIfExists(raw, tool.Get("input_schema"), "input_schema")
 	raw = codexDeleteJSONIfExists(raw, tool.Get("output_schema"), "output_schema")
 	raw = codexDeleteJSONIfExists(raw, gjson.GetBytes(raw, "parameters.$schema"), "parameters.$schema")
 	raw = codexDeleteJSONIfExists(raw, tool.Get("cache_control"), "cache_control")
 	return raw, true
+}
+
+// codexStripUnsupportedToolSchemaKeywords removes JSON Schema keywords rejected
+// by official Codex endpoints while preserving normal data stored under the same
+// names. Traversal follows schema-bearing keywords only, so a tool property whose
+// name is "uniqueItems" remains intact.
+func codexStripUnsupportedToolSchemaKeywords(schema []byte) ([]byte, bool) {
+	if len(schema) == 0 || !bytes.Contains(schema, []byte(`"uniqueItems"`)) {
+		return schema, false
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(schema))
+	decoder.UseNumber()
+	var value any
+	if errDecode := decoder.Decode(&value); errDecode != nil {
+		return schema, false
+	}
+	if !codexStripUnsupportedToolSchemaValue(value) {
+		return schema, false
+	}
+	normalized, errEncode := json.Marshal(value)
+	if errEncode != nil {
+		return schema, false
+	}
+	return normalized, true
+}
+
+func codexStripUnsupportedToolSchemaValue(value any) bool {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+
+	changed := false
+	if _, exists := object["uniqueItems"]; exists {
+		delete(object, "uniqueItems")
+		changed = true
+	}
+
+	for _, key := range []string{
+		"additionalItems", "additionalProperties", "contains", "contentSchema",
+		"else", "if", "items", "not", "propertyNames", "then",
+		"unevaluatedItems", "unevaluatedProperties",
+	} {
+		if child, exists := object[key]; exists && codexStripUnsupportedToolSchemaValue(child) {
+			changed = true
+		}
+	}
+
+	for _, key := range []string{
+		"$defs", "definitions", "dependentSchemas", "patternProperties", "properties",
+	} {
+		if children, okChildren := object[key].(map[string]any); okChildren {
+			for name, child := range children {
+				if codexStripUnsupportedToolSchemaValue(child) {
+					children[name] = child
+					changed = true
+				}
+			}
+		}
+	}
+
+	for _, key := range []string{"allOf", "anyOf", "oneOf", "prefixItems"} {
+		if children, okChildren := object[key].([]any); okChildren {
+			for _, child := range children {
+				if codexStripUnsupportedToolSchemaValue(child) {
+					changed = true
+				}
+			}
+		}
+	}
+
+	// The schema-bearing keywords above cover the forms accepted by Codex and
+	// used by MCP tool definitions. Do not walk default/enum/const/example values:
+	// those are user data, not schemas.
+	return changed
 }
 
 func normalizeCodexFinalUpstreamNamespaceTool(tool gjson.Result) ([]byte, bool) {

@@ -725,6 +725,10 @@ func TestCodexTokenizerKeyNormalizesModelFamilies(t *testing.T) {
 		want  string
 	}{
 		{model: "", want: "cl100k_base"},
+		{model: "gpt-6", want: "gpt-6"},
+		{model: "gpt-6.2-sol", want: "gpt-6"},
+		{model: "GPT-6-ASTRA", want: "gpt-6"},
+		{model: "gpt-60", want: "cl100k_base"},
 		{model: "gpt-5.4-mini", want: "gpt-5"},
 		{model: "GPT-5.3-CODEX", want: "gpt-5"},
 		{model: " GPT-4.1-MINI ", want: "gpt-4.1"},

@@ -100,35 +100,6 @@ func ApplyAuthFileOptionsFromMetadata(auth *Auth) {
 			auth.Attributes["note"] = note
 		}
 	}
-	if userAgent, ok := authFileClientProfileString(auth.Metadata, "user_agent", "user-agent", "userAgent", "header:User-Agent"); ok {
-		if auth.Attributes == nil {
-			auth.Attributes = make(map[string]string)
-		}
-		delete(auth.Attributes, "user_agent")
-		delete(auth.Attributes, "user-agent")
-		delete(auth.Attributes, "userAgent")
-		if userAgent == "" {
-			delete(auth.Attributes, "header:User-Agent")
-		} else {
-			auth.Attributes["header:User-Agent"] = userAgent
-		}
-	}
-	if originator, ok := authFileClientProfileString(auth.Metadata, AuthFileCodexOriginatorKey, AuthFileCodexOriginatorHeader, "header:"+AuthFileCodexOriginatorHeader); ok {
-		authFileSetOriginatorAttribute(auth, originator)
-	}
-	if betaFeatures, ok := authFileClientProfileString(auth.Metadata, AuthFileCodexBetaFeaturesKey, "beta-features", "betaFeatures", "header:"+AuthFileCodexBetaFeaturesHeader); ok {
-		authFileSetHeaderAttribute(auth, AuthFileCodexBetaFeaturesHeader, betaFeatures, authFileCodexBetaFeaturesKeys...)
-	}
-	if installationID, ok := authFileClientProfileString(auth.Metadata, AuthFileCodexInstallationIDKey, "installation-id", "installationId", "header:"+AuthFileCodexInstallationIDHeader); ok {
-		authFileSetHeaderAttribute(auth, AuthFileCodexInstallationIDHeader, installationID, authFileCodexInstallationIDKeys...)
-	}
-	if includeTimingMetrics, ok := authFileClientProfileBool(auth.Metadata, AuthFileCodexIncludeTimingMetricsKey, "include-timing-metrics", "includeTimingMetrics", "header:"+AuthFileCodexIncludeTimingMetricsHeader); ok {
-		if includeTimingMetrics {
-			authFileSetHeaderAttribute(auth, AuthFileCodexIncludeTimingMetricsHeader, "true", authFileCodexIncludeTimingMetricsKeys...)
-		} else {
-			authFileSetHeaderAttribute(auth, AuthFileCodexIncludeTimingMetricsHeader, "", authFileCodexIncludeTimingMetricsKeys...)
-		}
-	}
 	if websockets, ok := authFileMetadataFirstBool(auth.Metadata, "websockets", "websocket"); ok {
 		if auth.Attributes == nil {
 			auth.Attributes = make(map[string]string)
@@ -141,6 +112,7 @@ func ApplyAuthFileOptionsFromMetadata(auth *Auth) {
 		}
 		auth.Attributes[AuthFileServiceTierPassthroughKey] = strconv.FormatBool(serviceTierPassthrough)
 	}
+	applyOAuthModelAliasesFromMetadata(auth)
 }
 
 // AuthFileProviderFromMetadata infers the runtime provider for auth-file JSON.

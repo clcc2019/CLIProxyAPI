@@ -17,6 +17,9 @@ import (
 
 // MarkResult records an execution result and notifies hooks.
 func (m *Manager) MarkResult(ctx context.Context, result Result) {
+	if result.ExecutionSeq == 0 && ctx != nil {
+		result.ExecutionSeq, _ = ctx.Value(executionSeqContextKey{}).(uint64)
+	}
 	if m == nil || result.AuthID == "" {
 		return
 	}
@@ -40,6 +43,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 	var schedulerSnapshot *Auth
 	var errorEventAuthSnapshot *Auth
 	invalidateAuthAffinity := false
+	authPriorityChanged := false
 	publishErrorEvent := m.shouldPublishErrorEvent(result)
 
 	m.mu.Lock()
@@ -47,6 +51,25 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		now := time.Now()
 		auth.recordRuntimeResult(now, result.Success)
 		persistAuthID = auth.ID
+		if !result.Success && authFilePathForRemoval(auth) != "" && !authRuntimeOnly(auth) && isAuthFileServerOverloadedResultError(result.Error) {
+			metadataPriority, hasMetadataPriority := 0, false
+			if auth.Metadata != nil {
+				metadataPriority, hasMetadataPriority = authFileMetadataInt(auth.Metadata["priority"])
+			}
+			if authPriority(auth) != -2 || !hasMetadataPriority || metadataPriority != -2 {
+				if auth.Metadata == nil {
+					auth.Metadata = make(map[string]any)
+				}
+				if auth.Attributes == nil {
+					auth.Attributes = make(map[string]string)
+				}
+				auth.Metadata["priority"] = -2
+				auth.Attributes["priority"] = "-2"
+				auth.UpdatedAt = now
+				authPriorityChanged = true
+				schedulerDirty = true
+			}
+		}
 
 		if result.Success {
 			// A successful request that was already in flight when a whole-auth
@@ -55,7 +78,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			// Otherwise a late success can reset the aggregate state and make an
 			// exhausted auth selectable again before its reset time.
 			quotaCooldownActive := authScopedQuotaCooldownActive(auth, now)
-			if result.Model != "" && !quotaCooldownActive {
+			state := lookupModelState(auth, result.Model)
+			retainModelCooldown := result.ExecutionSeq > 0 && state != nil && state.NextRetryAfter.After(now) && state.cooldownRecordedSeq > 0 && result.ExecutionSeq <= state.cooldownRecordedSeq
+			retainAuthCooldown := result.ExecutionSeq > 0 && auth.NextRetryAfter.After(now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
+			if result.Model != "" && !quotaCooldownActive && !retainModelCooldown && !retainAuthCooldown {
 				state := lookupModelState(auth, result.Model)
 				if !authStateIsClean(auth) || (state != nil && !modelStateIsClean(state)) {
 					state = ensureModelState(auth, result.Model)
@@ -71,7 +97,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 					clearModelQuota = true
 					schedulerDirty = true
 				}
-			} else if result.Model == "" && !quotaCooldownActive {
+			} else if result.Model == "" && !quotaCooldownActive && !retainAuthCooldown {
 				if !authStateIsClean(auth) {
 					schedulerDirty = true
 				}
@@ -204,6 +230,17 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
+		if !result.Success && !shouldSkipCredentialCooldown(result.Error) {
+			watermark := m.executionSeq.Load()
+			if auth.NextRetryAfter.After(now) && (result.Model == "" || result.AuthScoped || isAuthWideResultError(result.Error)) {
+				auth.cooldownRecordedSeq = watermark
+			}
+			for model, state := range auth.ModelStates {
+				if state != nil && state.NextRetryAfter.After(now) && (model == result.Model || result.AuthScoped || isAuthWideResultError(result.Error)) {
+					state.cooldownRecordedSeq = watermark
+				}
+			}
+		}
 		if schedulerDirty {
 			schedulerSnapshot = auth.CloneForScheduler()
 		}
@@ -218,7 +255,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 	}
 	releaseMutation()
 	if m.scheduler != nil && schedulerSnapshot != nil {
-		m.scheduler.upsertAuthResult(schedulerSnapshot, result)
+		if authPriorityChanged {
+			m.scheduler.upsertAuth(schedulerSnapshot)
+		} else {
+			m.scheduler.upsertAuthResult(schedulerSnapshot, result)
+		}
 	}
 	if invalidateAuthAffinity {
 		m.invalidateSessionAffinityForAuth(result.AuthID)
@@ -278,6 +319,7 @@ func (m *Manager) MarkAuthQuotaCooldown(ctx context.Context, authID string, reco
 		auth.Status = StatusError
 		auth.StatusMessage = "quota exhausted"
 		auth.NextRetryAfter = recoverAt
+		auth.cooldownRecordedSeq = m.executionSeq.Load()
 		auth.Quota = QuotaState{
 			Exceeded:      true,
 			Reason:        "quota",
@@ -664,6 +706,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.NextRetryAfter = time.Time{}
 	state.LastError = nil
 	state.Quota = QuotaState{}
+	state.cooldownRecordedSeq = 0
 	state.UpdatedAt = now
 }
 
@@ -814,6 +857,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.Quota.AuthScope = false
 	auth.LastError = nil
 	auth.NextRetryAfter = time.Time{}
+	auth.cooldownRecordedSeq = 0
 	auth.UpdatedAt = now
 }
 
@@ -843,6 +887,9 @@ func resultErrorFromError(err error) *Error {
 	if resultErr.HTTPStatus == 0 {
 		resultErr.HTTPStatus = statusCodeFromError(err)
 	}
+	if isStreamTruncatedError(err) {
+		resultErr.Code = ErrorCodeStreamTruncated
+	}
 	applyUsageLimitResultClassification(resultErr, err)
 	if isConnectionLifecycleError(err) && resultErr.Code == "" {
 		resultErr.Code = connectionLifecycleErrorCode
@@ -851,7 +898,7 @@ func resultErrorFromError(err error) *Error {
 }
 
 func shouldSkipCredentialCooldown(err *Error) bool {
-	if isRequestScopedResultError(err) {
+	if isRequestScopedResultError(err) || (err != nil && (err.Code == ErrorCodeStreamTruncated || err.Code == ErrorCodeZeroOutput)) {
 		return true
 	}
 	if err != nil && err.Code == ErrorCodeForceCooldown {
@@ -1230,6 +1277,9 @@ func isRequestInvalidResultError(err *Error) bool {
 // Generic 400s still fall through because this project uses credential failover
 // to recover provider-scoped session and account-policy failures.
 func isRequestInvalidError(err error) bool {
+	if isStreamTruncatedError(err) {
+		return true
+	}
 	if err == nil {
 		return false
 	}
@@ -1397,4 +1447,11 @@ func quotaRecoverAt(now time.Time, retryAfter *time.Duration) time.Time {
 		}
 	}
 	return recoverAt
+}
+
+// executionSeqContextKey carries the dispatch stamp through asynchronous streams.
+type executionSeqContextKey struct{}
+
+func (m *Manager) withExecutionSeq(ctx context.Context) context.Context {
+	return context.WithValue(ctx, executionSeqContextKey{}, m.executionSeq.Add(1))
 }

@@ -476,7 +476,7 @@ func TestAuthFileEventsDoNotInvokeSnapshotCoreAuths(t *testing.T) {
 
 	origSnapshot := snapshotCoreAuthsFunc
 	var snapshotCalls int32
-	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string) []*coreauth.Auth {
+	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string, _ ...map[string]struct{}) []*coreauth.Auth {
 		atomic.AddInt32(&snapshotCalls, 1)
 		return origSnapshot(cfg, authDir)
 	}
@@ -744,7 +744,7 @@ func TestReloadClientsReusesCachedFileAuthsForOrdinaryConfigChange(t *testing.T)
 
 	origSnapshot := snapshotCoreAuthsFunc
 	var snapshotCalls int32
-	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string) []*coreauth.Auth {
+	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string, _ ...map[string]struct{}) []*coreauth.Auth {
 		atomic.AddInt32(&snapshotCalls, 1)
 		return origSnapshot(cfg, authDir)
 	}
@@ -785,7 +785,7 @@ func TestReloadClientsForceRefreshRescansFileAuths(t *testing.T) {
 
 	origSnapshot := snapshotCoreAuthsFunc
 	var snapshotCalls int32
-	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string) []*coreauth.Auth {
+	snapshotCoreAuthsFunc = func(cfg *config.Config, authDir string, _ ...map[string]struct{}) []*coreauth.Auth {
 		atomic.AddInt32(&snapshotCalls, 1)
 		return origSnapshot(cfg, authDir)
 	}

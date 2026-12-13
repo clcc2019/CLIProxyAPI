@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestCodexStaticModelsIncludeGPT55WithExpectedContextLength(t *testing.T) {
+func TestCodexStaticModelsIncludeGPT61TerraWithExpectedContextLength(t *testing.T) {
 	tests := []struct {
 		name   string
 		models []*ModelInfo
@@ -17,22 +17,22 @@ func TestCodexStaticModelsIncludeGPT55WithExpectedContextLength(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			info := findModelInfo(tt.models, "gpt-5.5")
+			info := findModelInfo(tt.models, "gpt-6.1-terra")
 			if info == nil {
-				t.Fatal("gpt-5.5 not found")
+				t.Fatal("gpt-6.1-terra not found")
 			}
-			if info.ContextLength != 272000 {
-				t.Fatalf("context length = %d, want 272000", info.ContextLength)
+			if info.ContextLength != 500000 {
+				t.Fatalf("context length = %d, want 500000", info.ContextLength)
 			}
 		})
 	}
 
-	info := LookupStaticModelInfo("gpt-5.5")
+	info := LookupStaticModelInfo("gpt-6.1-terra")
 	if info == nil {
-		t.Fatal("LookupStaticModelInfo did not find gpt-5.5")
+		t.Fatal("LookupStaticModelInfo did not find gpt-6.1-terra")
 	}
-	if info.ContextLength != 272000 {
-		t.Fatalf("lookup context length = %d, want 272000", info.ContextLength)
+	if info.ContextLength != 500000 {
+		t.Fatalf("lookup context length = %d, want 500000", info.ContextLength)
 	}
 }
 
@@ -60,6 +60,33 @@ func TestCodexStaticModelsIncludeGPT6Astra(t *testing.T) {
 
 	if info := findModelInfo(GetCodexFreeModels(), "gpt-6-astra"); info != nil {
 		t.Fatalf("gpt-6-astra unexpectedly available in codex-free: %#v", info)
+	}
+}
+
+func TestCodexStaticModelsIncludeGPT63Astra(t *testing.T) {
+	tests := []struct {
+		name   string
+		models []*ModelInfo
+	}{
+		{name: "team", models: GetCodexTeamModels()},
+		{name: "plus", models: GetCodexPlusModels()},
+		{name: "pro", models: GetCodexProModels()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := findModelInfo(tt.models, "gpt-6.3-astra")
+			if info == nil {
+				t.Fatal("gpt-6.3-astra not found")
+			}
+			if info.ContextLength != 272000 {
+				t.Fatalf("context length = %d, want 272000", info.ContextLength)
+			}
+		})
+	}
+
+	if info := findModelInfo(GetCodexFreeModels(), "gpt-6.3-astra"); info != nil {
+		t.Fatalf("gpt-6.3-astra unexpectedly available in codex-free: %#v", info)
 	}
 }
 
@@ -98,34 +125,22 @@ func TestCodexStaticModelsIncludeGPT56Family(t *testing.T) {
 		t.Fatalf("lookup context length = %d, want 272000", info.ContextLength)
 	}
 
-	luna := findModelInfo(GetCodexFreeModels(), "gpt-5.6-luna")
-	if luna == nil || luna.Config == nil {
-		t.Fatal("gpt-5.6-luna model config was not loaded")
-	}
-	if got := luna.Config.OverrideHeader["user-agent"]; got != "codex-tui/0.144.1 (Mac OS 26.5.1; arm64) iTerm.app/3.6.11 (codex-tui; 0.144.1)" {
-		t.Fatalf("gpt-5.6-luna user-agent override = %q", got)
-	}
-	if got := luna.Config.OverrideHeader["originator"]; got != "codex-tui" {
-		t.Fatalf("gpt-5.6-luna originator override = %q, want codex-tui", got)
-	}
-	overrides := LookupModelHeaderOverrides("gpt-5.6-luna", "codex")
-	if overrides.UserAgent != luna.Config.OverrideHeader["user-agent"] || overrides.Originator != "codex-tui" {
-		t.Fatalf("static model header projection = %+v", overrides)
+	for _, models := range [][]*ModelInfo{GetCodexFreeModels(), GetCodexPlusModels(), GetCodexTeamModels(), GetCodexProModels()} {
+		for _, model := range models {
+			if model.Config != nil && len(model.Config.OverrideHeader) != 0 {
+				t.Fatalf("model %s must not carry identity header overrides", model.ID)
+			}
+		}
 	}
 
-	clone := cloneModelInfo(luna)
-	clone.Config.OverrideHeader["originator"] = "mutated"
-	if got := luna.Config.OverrideHeader["originator"]; got != "codex-tui" {
-		t.Fatalf("model config clone shares override map, original originator = %q", got)
-	}
 }
 
 func TestCodexStaticModelsMatchCommunityPlanSets(t *testing.T) {
 	want := map[string][]string{
-		"free": {"gpt-6-luna", "gpt-5.5", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
-		"team": {"gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
-		"plus": {"gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
-		"pro":  {"gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
+		"free": {"gpt-6-chat-thinking", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
+		"team": {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-chat-thinking", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
+		"plus": {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-chat-thinking", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
+		"pro":  {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-chat-thinking", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "codex-auto-review"},
 	}
 	actual := map[string][]*ModelInfo{
 		"free": GetCodexFreeModels(),
@@ -154,23 +169,9 @@ func TestCodexStaticModelsMatchCommunityPlanSets(t *testing.T) {
 	}
 }
 
-func BenchmarkLookupModelHeaderOverrides(b *testing.B) {
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		overrides := LookupModelHeaderOverrides("gpt-5.6-luna", "codex")
-		if overrides.UserAgent == "" || overrides.Originator == "" {
-			b.Fatal("missing model header overrides")
-		}
-	}
-}
-
-func TestCodexFreeStaticModelsIncludeGPT55WithExpectedContextLength(t *testing.T) {
-	info := findModelInfo(GetCodexFreeModels(), "gpt-5.5")
-	if info == nil {
-		t.Fatal("gpt-5.5 not found in codex-free")
-	}
-	if info.ContextLength != 272000 {
-		t.Fatalf("context length = %d, want 272000", info.ContextLength)
+func TestCodexFreeStaticModelsExcludeGPT61Terra(t *testing.T) {
+	if info := findModelInfo(GetCodexFreeModels(), "gpt-6.1-terra"); info != nil {
+		t.Fatalf("gpt-6.1-terra unexpectedly available in codex-free: %#v", info)
 	}
 }
 
@@ -198,12 +199,12 @@ func TestStaticProviderModelsIncludeLatestSyncedModels(t *testing.T) {
 }
 
 func TestCodexClientModelSupportsParallelToolCallsUsesEmbeddedCatalog(t *testing.T) {
-	supported, ok := CodexClientModelSupportsParallelToolCalls("gpt-5.4")
+	supported, ok := CodexClientModelSupportsParallelToolCalls("gpt-6.3-astra")
 	if !ok {
-		t.Fatal("expected gpt-5.4 in embedded Codex client model catalog")
+		t.Fatal("expected gpt-6.3-astra in embedded Codex client model catalog")
 	}
 	if !supported {
-		t.Fatal("gpt-5.4 should support parallel tool calls")
+		t.Fatal("gpt-6.3-astra should support parallel tool calls")
 	}
 
 	if _, ok := CodexClientModelSupportsParallelToolCalls("unknown-model"); ok {
@@ -212,50 +213,42 @@ func TestCodexClientModelSupportsParallelToolCallsUsesEmbeddedCatalog(t *testing
 }
 
 func TestCodexClientModelCapabilitiesForModelUsesEmbeddedCatalog(t *testing.T) {
-	capabilities, ok := CodexClientModelCapabilitiesForModel("gpt-5.4")
+	capabilities, ok := CodexClientModelCapabilitiesForModel("gpt-6.3-astra")
 	if !ok {
-		t.Fatal("expected gpt-5.4 in embedded Codex client model catalog")
+		t.Fatal("expected gpt-6.3-astra in embedded Codex client model catalog")
 	}
 	if !capabilities.SupportsParallelToolCalls {
-		t.Fatal("gpt-5.4 should support parallel tool calls")
+		t.Fatal("gpt-6.3-astra should support parallel tool calls")
 	}
 	if !capabilities.SupportsReasoningSummaries {
-		t.Fatal("gpt-5.4 should support reasoning summaries")
+		t.Fatal("gpt-6.3-astra should support reasoning summaries")
 	}
 	if !capabilities.SupportsReasoningSummaryParameter {
-		t.Fatal("gpt-5.4 should default to supporting the reasoning.summary parameter")
+		t.Fatal("gpt-6.3-astra should default to supporting the reasoning.summary parameter")
 	}
 	if capabilities.DefaultReasoningLevel != "medium" {
 		t.Fatalf("default reasoning level = %q, want medium", capabilities.DefaultReasoningLevel)
 	}
 	if len(capabilities.SupportedReasoningLevels) == 0 {
-		t.Fatal("gpt-5.4 should expose the embedded supported reasoning levels")
+		t.Fatal("gpt-6.3-astra should expose the embedded supported reasoning levels")
 	}
 	if !capabilities.SupportsVerbosity {
-		t.Fatal("gpt-5.4 should support verbosity")
+		t.Fatal("gpt-6.3-astra should support verbosity")
 	}
 	if capabilities.DefaultVerbosity != "low" {
 		t.Fatalf("default verbosity = %q, want low", capabilities.DefaultVerbosity)
 	}
-	if capabilities.UseResponsesLite {
-		t.Fatal("gpt-5.4 should not use responses_lite in the current official catalog")
+	if !capabilities.UseResponsesLite {
+		t.Fatal("gpt-6.3-astra should use responses_lite")
 	}
 	if !capabilities.SupportsImageDetailOriginal {
-		t.Fatal("gpt-5.4 should support original image detail")
+		t.Fatal("gpt-6.3-astra should support original image detail")
 	}
 	if len(capabilities.ServiceTiers) != 1 || capabilities.ServiceTiers[0] != "priority" {
 		t.Fatalf("service tiers = %#v, want [priority]", capabilities.ServiceTiers)
 	}
 	if capabilities.DefaultServiceTier != "" {
 		t.Fatalf("default service tier = %q, want empty", capabilities.DefaultServiceTier)
-	}
-
-	gpt52Capabilities, ok := CodexClientModelCapabilitiesForModel("gpt-5.2")
-	if !ok {
-		t.Fatal("expected gpt-5.2 in embedded Codex client model catalog")
-	}
-	if gpt52Capabilities.SupportsImageDetailOriginal {
-		t.Fatal("gpt-5.2 should not support original image detail")
 	}
 
 	if _, ok := CodexClientModelCapabilitiesForModel("unknown-model"); ok {
@@ -274,8 +267,8 @@ func TestCodexClientModelCapabilitiesIncludeGPT56(t *testing.T) {
 	if capabilities.DefaultReasoningLevel != "low" {
 		t.Fatalf("default reasoning level = %q, want low", capabilities.DefaultReasoningLevel)
 	}
-	if len(capabilities.ServiceTiers) != 2 || capabilities.ServiceTiers[0] != "priority" || capabilities.ServiceTiers[1] != "ultrafast" {
-		t.Fatalf("service tiers = %#v, want [priority ultrafast]", capabilities.ServiceTiers)
+	if len(capabilities.ServiceTiers) != 1 || capabilities.ServiceTiers[0] != "priority" {
+		t.Fatalf("service tiers = %#v, want [priority]", capabilities.ServiceTiers)
 	}
 }
 
@@ -296,8 +289,8 @@ func TestCodexClientModelCapabilitiesIncludeGPT6Astra(t *testing.T) {
 	if !capabilities.SupportsImageDetailOriginal {
 		t.Fatal("gpt-6-astra should support original image detail")
 	}
-	if capabilities.DefaultReasoningLevel != "low" {
-		t.Fatalf("default reasoning level = %q, want low", capabilities.DefaultReasoningLevel)
+	if capabilities.DefaultReasoningLevel != "medium" {
+		t.Fatalf("default reasoning level = %q, want medium", capabilities.DefaultReasoningLevel)
 	}
 	wantLevels := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 	if len(capabilities.SupportedReasoningLevels) != len(wantLevels) {
@@ -320,6 +313,28 @@ func TestCodexClientModelCapabilitiesIncludeGPT61Sol(t *testing.T) {
 	}
 	if !capabilities.SupportsParallelToolCalls || !capabilities.UseResponsesLite {
 		t.Fatalf("gpt-6.1-sol capabilities = %#v, want parallel tools and responses_lite", capabilities)
+	}
+	if capabilities.DefaultReasoningLevel != "low" {
+		t.Fatalf("default reasoning level = %q, want low", capabilities.DefaultReasoningLevel)
+	}
+	wantLevels := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
+	if len(capabilities.SupportedReasoningLevels) != len(wantLevels) {
+		t.Fatalf("reasoning levels = %#v, want %#v", capabilities.SupportedReasoningLevels, wantLevels)
+	}
+	for i, want := range wantLevels {
+		if capabilities.SupportedReasoningLevels[i] != want {
+			t.Fatalf("reasoning levels = %#v, want %#v", capabilities.SupportedReasoningLevels, wantLevels)
+		}
+	}
+}
+
+func TestCodexClientModelCapabilitiesIncludeGPT61Terra(t *testing.T) {
+	capabilities, ok := CodexClientModelCapabilitiesForModel("gpt-6.1-terra")
+	if !ok {
+		t.Fatal("expected gpt-6.1-terra in embedded Codex client model catalog")
+	}
+	if !capabilities.SupportsParallelToolCalls || !capabilities.UseResponsesLite {
+		t.Fatalf("gpt-6.1-terra capabilities = %#v, want parallel tools and responses_lite", capabilities)
 	}
 	if capabilities.DefaultReasoningLevel != "low" {
 		t.Fatalf("default reasoning level = %q, want low", capabilities.DefaultReasoningLevel)

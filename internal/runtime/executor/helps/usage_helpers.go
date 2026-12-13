@@ -245,6 +245,16 @@ func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format stri
 	r.serviceTier = extractServiceTierFromPayload(payload)
 }
 
+// SetReasoningEffort overrides the effective upstream reasoning effort used by
+// usage records. Codex WebSocket continuations call this when the current
+// request omits an explicit effort but inherits one from its parent response.
+func (r *UsageReporter) SetReasoningEffort(effort string) {
+	if r == nil {
+		return
+	}
+	r.reasoning = normalizeReasoningEffortValue(effort)
+}
+
 func (r *UsageReporter) TrackHTTPClient(client *http.Client) *http.Client {
 	if r == nil || client == nil {
 		return client
@@ -538,6 +548,10 @@ func failFromErrors(errs ...error) usage.Failure {
 			continue
 		}
 		fail := usage.Failure{Body: strings.TrimSpace(err.Error())}
+		var truncated interface{ IsStreamTruncated() bool }
+		if errors.As(err, &truncated) && truncated.IsStreamTruncated() {
+			fail.Code = usage.FailureStreamTruncatedCode
+		}
 		var se interface{ StatusCode() int }
 		if errors.As(err, &se) && se != nil {
 			fail.StatusCode = se.StatusCode()
@@ -840,6 +854,15 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	if b == nil || !ok {
 		return
 	}
+	if b.ok && !hasNonZeroTokenUsage(detail) && hasStructuredUsageDetail(detail) {
+		detail.InputTokens = b.detail.InputTokens
+		detail.OutputTokens = b.detail.OutputTokens
+		detail.ReasoningTokens = b.detail.ReasoningTokens
+		detail.CachedTokens = b.detail.CachedTokens
+		detail.CacheReadTokens = b.detail.CacheReadTokens
+		detail.CacheCreationTokens = b.detail.CacheCreationTokens
+		detail.TotalTokens = b.detail.TotalTokens
+	}
 	responseServiceTier := strings.TrimSpace(detail.ResponseServiceTier)
 	if responseServiceTier == "" || hasNonZeroTokenUsage(detail) {
 		preservedTier := b.detail.ResponseServiceTier
@@ -851,6 +874,16 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 		b.detail.ResponseServiceTier = responseServiceTier
 	}
 	b.ok = true
+}
+
+func hasStructuredUsageDetail(detail usage.Detail) bool {
+	return detail.CacheDetails != nil || detail.ToolUsageDetails != nil || detail.CostDetails != nil ||
+		detail.Iterations != nil || detail.MediaCounts != nil || detail.ImageDetails != nil ||
+		detail.RequestedImageDetails != nil || detail.ImageCount != nil || detail.WebSearchRequests != nil ||
+		detail.TextInputTokens != nil || detail.ImageInputTokens != nil || detail.AudioInputTokens != nil ||
+		detail.VideoInputTokens != nil || detail.FileInputTokens != nil || detail.CachedTextTokens != nil ||
+		detail.CachedImageTokens != nil || detail.CachedAudioTokens != nil || detail.TextOutputTokens != nil ||
+		detail.ImageOutputTokens != nil || detail.AudioOutputTokens != nil
 }
 
 // ObserveOpenAIStream records response-tier state and the latest usage from an
@@ -907,25 +940,147 @@ func (b *StreamUsageBuffer) Detail() (usage.Detail, bool) {
 }
 
 func parseGeminiFamilyUsageDetail(node gjson.Result) usage.Detail {
+	promptTokens := firstExistingInt(node, "promptTokenCount", "prompt_token_count")
+	toolUseTokens := firstExistingInt(node, "toolUsePromptTokenCount", "tool_use_prompt_token_count")
 	detail := usage.Detail{
-		InputTokens:     node.Get("promptTokenCount").Int(),
-		OutputTokens:    node.Get("candidatesTokenCount").Int(),
-		ReasoningTokens: node.Get("thoughtsTokenCount").Int(),
-		TotalTokens:     node.Get("totalTokenCount").Int(),
-		CachedTokens:    node.Get("cachedContentTokenCount").Int(),
+		InputTokens:     promptTokens + toolUseTokens,
+		OutputTokens:    firstExistingInt(node, "candidatesTokenCount", "candidates_token_count"),
+		ReasoningTokens: firstExistingInt(node, "thoughtsTokenCount", "thoughts_token_count"),
+		TotalTokens:     firstExistingInt(node, "totalTokenCount", "total_token_count"),
+		CachedTokens:    firstExistingInt(node, "cachedContentTokenCount", "cached_content_token_count"),
 	}
+	detail.CacheReadTokens = detail.CachedTokens
 	if detail.TotalTokens == 0 {
 		detail.TotalTokens = detail.InputTokens + detail.OutputTokens + detail.ReasoningTokens
 	}
+	if tier := strings.TrimSpace(firstExistingString(node, "serviceTier", "service_tier")); tier != "" {
+		detail.ResponseServiceTier = tier
+		detail.UpstreamServiceTier = tier
+	}
+	if tier := strings.TrimSpace(firstExistingString(node, "trafficType", "traffic_type")); tier != "" {
+		detail.UpstreamServiceTier = tier
+		if detail.ResponseServiceTier == "" {
+			detail.ResponseServiceTier = tier
+		}
+	}
+	if toolUseTokens > 0 {
+		detail.ToolUsageDetails = &usage.ToolUsageDetails{Extra: map[string]int64{"tool_use_prompt_tokens": toolUseTokens}}
+	}
+	parseGeminiModalityUsage(node, &detail)
 	return detail
+}
+
+func firstExistingInt(node gjson.Result, paths ...string) int64 {
+	for _, path := range paths {
+		if value := node.Get(path); value.Exists() {
+			return value.Int()
+		}
+	}
+	return 0
+}
+
+func firstExistingString(node gjson.Result, paths ...string) string {
+	for _, path := range paths {
+		if value := node.Get(path); value.Exists() && value.Type == gjson.String {
+			return value.String()
+		}
+	}
+	return ""
+}
+
+func parseGeminiModalityUsage(node gjson.Result, detail *usage.Detail) {
+	if detail == nil {
+		return
+	}
+	parse := func(value gjson.Result, apply func(string, int64)) {
+		if !value.IsArray() {
+			return
+		}
+		value.ForEach(func(_, item gjson.Result) bool {
+			modality := strings.ToUpper(strings.TrimSpace(item.Get("modality").String()))
+			tokenCount := item.Get("tokenCount")
+			if !tokenCount.Exists() {
+				tokenCount = item.Get("token_count")
+			}
+			if modality != "" && tokenCount.Exists() {
+				apply(modality, tokenCount.Int())
+			}
+			return true
+		})
+	}
+	prompt := firstExistingUsageNode(node, "promptTokensDetails", "prompt_tokens_details")
+	tool := firstExistingUsageNode(node, "toolUsePromptTokensDetails", "tool_use_prompt_tokens_details")
+	cache := firstExistingUsageNode(node, "cacheTokensDetails", "cache_tokens_details")
+	candidates := firstExistingUsageNode(node, "candidatesTokensDetails", "candidates_tokens_details")
+	inputTotals := map[string]int64{}
+	parse(prompt, func(modality string, count int64) { inputTotals[modality] += count })
+	parse(tool, func(modality string, count int64) { inputTotals[modality] += count })
+	applyInputModalities(detail, inputTotals)
+	cachedTotals := map[string]int64{}
+	parse(cache, func(modality string, count int64) { cachedTotals[modality] += count })
+	applyCachedModalities(detail, cachedTotals)
+	outputTotals := map[string]int64{}
+	parse(candidates, func(modality string, count int64) { outputTotals[modality] += count })
+	applyOutputModalities(detail, outputTotals)
+}
+
+func applyInputModalities(detail *usage.Detail, totals map[string]int64) {
+	if count, ok := totals["TEXT"]; ok {
+		detail.TextInputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["IMAGE"]; ok {
+		detail.ImageInputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["AUDIO"]; ok {
+		detail.AudioInputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["VIDEO"]; ok {
+		detail.VideoInputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["DOCUMENT"]; ok {
+		detail.FileInputTokens = usage.Int64Ptr(count)
+	}
+}
+
+func applyCachedModalities(detail *usage.Detail, totals map[string]int64) {
+	if count, ok := totals["TEXT"]; ok {
+		detail.CachedTextTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["IMAGE"]; ok {
+		detail.CachedImageTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["AUDIO"]; ok {
+		detail.CachedAudioTokens = usage.Int64Ptr(count)
+	}
+}
+
+func applyOutputModalities(detail *usage.Detail, totals map[string]int64) {
+	if count, ok := totals["TEXT"]; ok {
+		detail.TextOutputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["IMAGE"]; ok {
+		detail.ImageOutputTokens = usage.Int64Ptr(count)
+	}
+	if count, ok := totals["AUDIO"]; ok {
+		detail.AudioOutputTokens = usage.Int64Ptr(count)
+	}
 }
 
 func hasGeminiFamilyUsageTokenFields(node gjson.Result) bool {
 	return node.Get("promptTokenCount").Exists() ||
+		node.Get("prompt_token_count").Exists() ||
+		node.Get("toolUsePromptTokenCount").Exists() ||
+		node.Get("tool_use_prompt_token_count").Exists() ||
 		node.Get("candidatesTokenCount").Exists() ||
+		node.Get("candidates_token_count").Exists() ||
 		node.Get("thoughtsTokenCount").Exists() ||
+		node.Get("thoughts_token_count").Exists() ||
 		node.Get("totalTokenCount").Exists() ||
-		node.Get("cachedContentTokenCount").Exists()
+		node.Get("total_token_count").Exists() ||
+		node.Get("cachedContentTokenCount").Exists() ||
+		node.Get("cached_content_token_count").Exists() ||
+		node.Get("promptTokensDetails").Exists() ||
+		node.Get("prompt_tokens_details").Exists()
 }
 
 func firstExistingUsageNode(root gjson.Result, paths ...string) gjson.Result {
@@ -947,6 +1102,75 @@ func ParseGeminiCLIUsage(data []byte) usage.Detail {
 		return usage.Detail{}
 	}
 	return parseGeminiFamilyUsageDetail(node)
+}
+
+// ParseInteractionsUsage extracts native Google Interactions token accounting.
+func ParseInteractionsUsage(data []byte) usage.Detail {
+	if len(data) == 0 || !gjson.ValidBytes(data) {
+		return usage.Detail{}
+	}
+	root := gjson.ParseBytes(data)
+	node := gjson.Result{}
+	for _, path := range []string{
+		"usage", "total_usage", "metadata.total_usage", "metadata.usage",
+		"usageMetadata", "usage_metadata", "interaction.usage",
+		"interaction.total_usage", "interaction.metadata.total_usage",
+	} {
+		if value := root.Get(path); value.Exists() {
+			node = value
+			break
+		}
+	}
+	if !node.Exists() {
+		return usage.Detail{}
+	}
+	firstInt := func(paths ...string) int64 {
+		for _, path := range paths {
+			if value := node.Get(path); value.Exists() {
+				return value.Int()
+			}
+		}
+		return 0
+	}
+	toolTokens := firstInt("tool_use_tokens", "total_tool_use_tokens", "toolUseTokens", "totalToolUseTokens")
+	detail := usage.Detail{
+		InputTokens:         firstInt("input_tokens", "prompt_tokens", "total_input_tokens") + toolTokens,
+		OutputTokens:        firstInt("output_tokens", "completion_tokens", "total_output_tokens"),
+		ReasoningTokens:     firstInt("reasoning_tokens", "thoughtsTokenCount", "total_thought_tokens"),
+		CachedTokens:        firstInt("cached_tokens", "cachedContentTokenCount", "total_cached_tokens"),
+		CacheReadTokens:     firstInt("cache_read_tokens", "cacheReadTokens"),
+		CacheCreationTokens: firstInt("cache_creation_tokens", "cacheCreationTokens", "cache_write_tokens", "cacheWriteTokens"),
+		TotalTokens:         firstInt("total_tokens", "totalTokenCount"),
+	}
+	if detail.CacheReadTokens == 0 && detail.CachedTokens > 0 {
+		detail.CacheReadTokens = detail.CachedTokens
+	}
+	if detail.TotalTokens == 0 {
+		detail.TotalTokens = detail.InputTokens + detail.OutputTokens + detail.ReasoningTokens
+	}
+	for _, path := range []string{"response.service_tier", "service_tier", "interaction.service_tier"} {
+		if tier := strings.TrimSpace(root.Get(path).String()); tier != "" {
+			detail.ResponseServiceTier = tier
+			break
+		}
+	}
+	return detail
+}
+
+// ParseInteractionsStreamUsage extracts usage from one Interactions SSE data frame.
+func ParseInteractionsStreamUsage(line []byte) (usage.Detail, bool) {
+	payload := jsonPayload(line)
+	if len(payload) == 0 {
+		payload = line
+	}
+	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+		return usage.Detail{}, false
+	}
+	detail := ParseInteractionsUsage(payload)
+	if detail.InputTokens == 0 && detail.OutputTokens == 0 && detail.CachedTokens == 0 && detail.TotalTokens == 0 {
+		return usage.Detail{}, false
+	}
+	return detail, true
 }
 
 func ParseGeminiUsage(data []byte) usage.Detail {
@@ -1058,7 +1282,15 @@ func hasOpenAIStyleUsageTokenFields(usageNode gjson.Result) bool {
 		usageNode.Get("input_tokens_details.cached_tokens").Exists() ||
 		usageNode.Get("input_tokens_details.cache_creation_tokens").Exists() ||
 		usageNode.Get("completion_tokens_details.reasoning_tokens").Exists() ||
-		usageNode.Get("output_tokens_details.reasoning_tokens").Exists()
+		usageNode.Get("output_tokens_details.reasoning_tokens").Exists() ||
+		usageNode.Get("prompt_tokens_details").Exists() ||
+		usageNode.Get("input_tokens_details").Exists() ||
+		usageNode.Get("completion_tokens_details").Exists() ||
+		usageNode.Get("output_tokens_details").Exists() ||
+		usageNode.Get("server_side_tool_usage_details").Exists() ||
+		usageNode.Get("server_side_tool_usage").Exists() ||
+		usageNode.Get("cost").Exists() ||
+		usageNode.Get("iterations").Exists()
 }
 
 func parseOpenAIStyleUsageNode(usageNode gjson.Result) usage.Detail {
@@ -1112,7 +1344,175 @@ func parseOpenAIStyleUsageNode(usageNode gjson.Result) usage.Detail {
 	if detail.TotalTokens == 0 {
 		detail.TotalTokens = detail.InputTokens + detail.OutputTokens
 	}
+	applyOpenAIStructuredUsage(usageNode, &detail)
 	return detail
+}
+
+func applyOpenAIStructuredUsage(usageNode gjson.Result, detail *usage.Detail) {
+	if detail == nil || !usageNode.Exists() {
+		return
+	}
+	inputDetails := firstExistingUsageNode(usageNode, "prompt_tokens_details", "input_tokens_details")
+	outputDetails := firstExistingUsageNode(usageNode, "completion_tokens_details", "output_tokens_details")
+	if inputDetails.Exists() {
+		detail.TextInputTokens = optionalInt64(inputDetails, "text_tokens", "text_token_count")
+		detail.ImageInputTokens = optionalInt64(inputDetails, "image_tokens", "image_token_count")
+		detail.AudioInputTokens = optionalInt64(inputDetails, "audio_tokens", "audio_token_count")
+		detail.VideoInputTokens = optionalInt64(inputDetails, "video_tokens", "video_token_count")
+		detail.FileInputTokens = optionalInt64(inputDetails, "file_tokens", "file_token_count")
+		detail.CachedTextTokens = optionalInt64(inputDetails, "cached_text_tokens")
+		detail.CachedImageTokens = optionalInt64(inputDetails, "cached_image_tokens")
+		detail.CachedAudioTokens = optionalInt64(inputDetails, "cached_audio_tokens")
+	}
+	if outputDetails.Exists() {
+		detail.TextOutputTokens = optionalInt64(outputDetails, "text_tokens", "text_token_count")
+		detail.ImageOutputTokens = optionalInt64(outputDetails, "image_tokens", "image_token_count")
+		detail.AudioOutputTokens = optionalInt64(outputDetails, "audio_tokens", "audio_token_count")
+		detail.AcceptedPredictionTokens = optionalInt64(outputDetails, "accepted_prediction_tokens")
+		detail.RejectedPredictionTokens = optionalInt64(outputDetails, "rejected_prediction_tokens")
+	}
+	if cacheCreation := optionalInt64(usageNode, "cache_creation_input_tokens"); cacheCreation != nil {
+		detail.CacheCreationTokens = *cacheCreation
+	}
+	if webSearch := optionalInt64(usageNode, "web_search_requests", "web_search_calls"); webSearch != nil {
+		ensureToolUsageDetails(detail).WebSearchCalls = webSearch
+		detail.WebSearchRequests = usage.CloneInt64Ptr(webSearch)
+	}
+	if sources := optionalInt64(usageNode, "num_sources_used"); sources != nil {
+		ensureToolUsageDetails(detail).NumSourcesUsed = sources
+	}
+	if imageCount := optionalInt64(usageNode, "image_count", "images_generated"); imageCount != nil {
+		detail.ImageCount = imageCount
+	}
+	applyOpenAIServerToolUsage(usageNode.Get("server_side_tool_usage_details"), detail)
+	applyOpenAIServerToolUsage(usageNode.Get("server_side_tool_usage"), detail)
+	applyCostDetails(usageNode, detail)
+	if speed := strings.TrimSpace(firstExistingString(usageNode, "speed")); speed != "" {
+		detail.Speed = speed
+	}
+	if geo := strings.TrimSpace(firstExistingString(usageNode, "inference_geo", "inferenceGeo")); geo != "" {
+		detail.InferenceGeo = geo
+	}
+	if iterations := parseUsageIterations(usageNode.Get("iterations")); len(iterations) > 0 {
+		detail.Iterations = usage.IterationsPtr(iterations)
+	}
+}
+
+func optionalInt64(node gjson.Result, paths ...string) *int64 {
+	for _, path := range paths {
+		if value := node.Get(path); value.Exists() && value.Type == gjson.Number {
+			return usage.Int64Ptr(value.Int())
+		}
+	}
+	return nil
+}
+
+func ensureToolUsageDetails(detail *usage.Detail) *usage.ToolUsageDetails {
+	if detail.ToolUsageDetails == nil {
+		detail.ToolUsageDetails = &usage.ToolUsageDetails{}
+	}
+	return detail.ToolUsageDetails
+}
+
+func applyOpenAIServerToolUsage(node gjson.Result, detail *usage.Detail) {
+	if detail == nil || !node.Exists() || !node.IsObject() {
+		return
+	}
+	node.ForEach(func(key, value gjson.Result) bool {
+		if value.Type != gjson.Number {
+			return true
+		}
+		name := strings.ToLower(strings.TrimSpace(key.String()))
+		tool := ensureToolUsageDetails(detail)
+		count := usage.Int64Ptr(value.Int())
+		switch name {
+		case "web_search", "web_search_calls":
+			tool.WebSearchCalls = count
+			detail.WebSearchRequests = usage.CloneInt64Ptr(count)
+		case "web_fetch", "web_fetch_calls":
+			tool.WebFetchCalls = count
+		case "x_search", "x_search_calls":
+			tool.XSearchCalls = count
+		case "code_execution", "code_execution_calls":
+			tool.CodeExecutionCalls = count
+		case "file_search", "file_search_calls":
+			tool.FileSearchCalls = count
+		case "mcp", "mcp_calls":
+			tool.MCPCalls = count
+		case "document_search", "document_search_calls":
+			tool.DocumentSearchCalls = count
+		case "image_generation", "image_generation_calls":
+			tool.ImageGenerationCalls = count
+		default:
+			if tool.Extra == nil {
+				tool.Extra = make(map[string]int64)
+			}
+			tool.Extra[name] = value.Int()
+		}
+		return true
+	})
+}
+
+func applyCostDetails(node gjson.Result, detail *usage.Detail) {
+	if detail == nil || !node.Exists() {
+		return
+	}
+	cost := &usage.CostDetails{
+		Cost:                             optionalFloat64(node, "cost"),
+		CostInUSDTicks:                   optionalInt64(node, "cost_in_usd_ticks"),
+		IsBYOK:                           optionalBool(node, "is_byok"),
+		UpstreamInferenceCost:            optionalFloat64(node, "upstream_inference_cost"),
+		UpstreamInferencePromptCost:      optionalFloat64(node, "upstream_inference_prompt_cost"),
+		UpstreamInferenceCompletionsCost: optionalFloat64(node, "upstream_inference_completions_cost"),
+	}
+	if cost.Cost != nil || cost.CostInUSDTicks != nil || cost.IsBYOK != nil || cost.UpstreamInferenceCost != nil || cost.UpstreamInferencePromptCost != nil || cost.UpstreamInferenceCompletionsCost != nil {
+		detail.CostDetails = cost
+	}
+}
+
+func optionalFloat64(node gjson.Result, paths ...string) *float64 {
+	for _, path := range paths {
+		if value := node.Get(path); value.Exists() && value.Type == gjson.Number {
+			return usage.Float64Ptr(value.Float())
+		}
+	}
+	return nil
+}
+
+func optionalBool(node gjson.Result, paths ...string) *bool {
+	for _, path := range paths {
+		if value := node.Get(path); value.Exists() && (value.Type == gjson.True || value.Type == gjson.False) {
+			return usage.BoolPtr(value.Bool())
+		}
+	}
+	return nil
+}
+
+func parseUsageIterations(node gjson.Result) []usage.IterationUsage {
+	if !node.IsArray() {
+		return nil
+	}
+	items := make([]usage.IterationUsage, 0, len(node.Array()))
+	node.ForEach(func(_, item gjson.Result) bool {
+		iteration := usage.IterationUsage{
+			Type:                     firstExistingString(item, "type"),
+			Model:                    firstExistingString(item, "model"),
+			InputTokens:              optionalInt64(item, "input_tokens"),
+			OutputTokens:             optionalInt64(item, "output_tokens"),
+			ThinkingTokens:           optionalInt64(item, "thinking_tokens"),
+			ReasoningTokens:          optionalInt64(item, "reasoning_tokens"),
+			CacheReadInputTokens:     optionalInt64(item, "cache_read_input_tokens"),
+			CacheCreationInputTokens: optionalInt64(item, "cache_creation_input_tokens"),
+			CacheCreation5mTokens:    optionalInt64(item, "cache_creation_5m_tokens"),
+			CacheCreation1hTokens:    optionalInt64(item, "cache_creation_1h_tokens"),
+		}
+		if cache := parseClaudeCacheCreationDetails(item.Get("cache_creation")); cache != nil {
+			iteration.CacheCreation = cache
+		}
+		items = append(items, iteration)
+		return true
+	})
+	return items
 }
 
 func ParseOpenAIStreamUsage(line []byte) (usage.Detail, bool) {
@@ -1188,7 +1588,70 @@ func parseClaudeUsageNode(usageNode gjson.Result) usage.Detail {
 		detail.CachedTokens = detail.CacheCreationTokens
 	}
 	detail.TotalTokens = detail.InputTokens + detail.OutputTokens
+	detail.CacheCreation5mTokens = optionalInt64(usageNode, "cache_creation_5m_input_tokens", "cache_creation_5m_tokens")
+	detail.CacheCreation1hTokens = optionalInt64(usageNode, "cache_creation_1h_input_tokens", "cache_creation_1h_tokens")
+	if cacheDetails := parseClaudeCacheCreationDetails(usageNode.Get("cache_creation")); cacheDetails != nil {
+		detail.CacheDetails = cacheDetails
+		if cacheDetails.Ephemeral5mInputTokens != nil {
+			detail.CacheCreation5mTokens = usage.CloneInt64Ptr(cacheDetails.Ephemeral5mInputTokens)
+		}
+		if cacheDetails.Ephemeral30mInputTokens != nil {
+			detail.CacheCreation30mTokens = usage.CloneInt64Ptr(cacheDetails.Ephemeral30mInputTokens)
+		}
+		if cacheDetails.Ephemeral1hInputTokens != nil {
+			detail.CacheCreation1hTokens = usage.CloneInt64Ptr(cacheDetails.Ephemeral1hInputTokens)
+		}
+		if cacheDetails.Ephemeral12hInputTokens != nil {
+			detail.CacheCreation12hTokens = usage.CloneInt64Ptr(cacheDetails.Ephemeral12hInputTokens)
+		}
+	}
+	if serverTools := usageNode.Get("server_tool_use"); serverTools.Exists() && serverTools.IsObject() {
+		if count := optionalInt64(serverTools, "web_search_requests", "web_search_calls"); count != nil {
+			ensureToolUsageDetails(&detail).WebSearchCalls = count
+			detail.WebSearchRequests = usage.CloneInt64Ptr(count)
+		}
+		if count := optionalInt64(serverTools, "web_fetch_requests", "web_fetch_calls"); count != nil {
+			ensureToolUsageDetails(&detail).WebFetchCalls = count
+		}
+	}
+	if iterations := parseUsageIterations(usageNode.Get("iterations")); len(iterations) > 0 {
+		detail.Iterations = usage.IterationsPtr(iterations)
+	}
+	if speed := strings.TrimSpace(firstExistingString(usageNode, "speed")); speed != "" {
+		detail.Speed = speed
+	}
+	if geo := strings.TrimSpace(firstExistingString(usageNode, "inference_geo", "inferenceGeo")); geo != "" {
+		detail.InferenceGeo = geo
+	}
 	return detail
+}
+
+func parseClaudeCacheCreationDetails(node gjson.Result) *usage.CacheDetails {
+	if !node.Exists() || !node.IsObject() {
+		return nil
+	}
+	details := &usage.CacheDetails{ByTTL: map[string]int64{}}
+	details.Ephemeral5mInputTokens = optionalInt64(node, "ephemeral_5m_input_tokens")
+	details.Ephemeral30mInputTokens = optionalInt64(node, "ephemeral_30m_input_tokens")
+	details.Ephemeral1hInputTokens = optionalInt64(node, "ephemeral_1h_input_tokens")
+	details.Ephemeral12hInputTokens = optionalInt64(node, "ephemeral_12h_input_tokens")
+	for ttl, value := range map[string]*int64{
+		"5m":  details.Ephemeral5mInputTokens,
+		"30m": details.Ephemeral30mInputTokens,
+		"1h":  details.Ephemeral1hInputTokens,
+		"12h": details.Ephemeral12hInputTokens,
+	} {
+		if value != nil {
+			details.ByTTL[ttl] = *value
+		}
+	}
+	if len(details.ByTTL) == 0 {
+		details.ByTTL = nil
+	}
+	if details.Ephemeral5mInputTokens == nil && details.Ephemeral30mInputTokens == nil && details.Ephemeral1hInputTokens == nil && details.Ephemeral12hInputTokens == nil {
+		return nil
+	}
+	return details
 }
 
 func usageDetailIsZero(detail usage.Detail) bool {
@@ -1198,7 +1661,11 @@ func usageDetailIsZero(detail usage.Detail) bool {
 		detail.CachedTokens == 0 &&
 		detail.CacheReadTokens == 0 &&
 		detail.CacheCreationTokens == 0 &&
-		detail.TotalTokens == 0
+		detail.TotalTokens == 0 &&
+		detail.CacheDetails == nil &&
+		detail.ToolUsageDetails == nil &&
+		detail.Iterations == nil &&
+		detail.CostDetails == nil
 }
 
 var stopChunkWithoutUsage sync.Map

@@ -36,6 +36,10 @@ remote-management:
 # Authentication directory (supports ~ for home directory)
 auth-dir: "~/.cli-proxy-api"
 
+# Maximum simultaneous requests per local authentication file (default: 1).
+# When all eligible files are busy, requests receive HTTP 429.
+auth-file-max-concurrency: 1
+
 # Background credential refresh is disabled by the service.
 # Credentials are refreshed only by explicit management actions for a selected auth file.
 # oauth-refresh:
@@ -85,6 +89,29 @@ auth-dir: "~/.cli-proxy-api"
 #       monthly-cost: 30
 #       total-cost: 100
 api-keys: []
+
+# Native provider API keys. The legacy list form is also accepted.
+# gemini-api-key:
+#   - api-key: "AIzaSy..."
+#     base-url: "https://generativelanguage.googleapis.com"
+#     prefix: "google"
+#     models:
+#       - name: "gemini-4-argon"
+#         alias: "gemini-4"
+# interactions-api-key:
+#   - api-key: "AIzaSy..."
+#     base-url: "https://generativelanguage.googleapis.com"
+#     prefix: "native"
+#     models:
+#       - name: "gemini-4-argon"
+#         alias: "gemini-4-native"
+# vertex-api-key:
+#   - api-key: "vertex-key"
+#     base-url: "https://aiplatform.googleapis.com"
+#     prefix: "vertex"
+#     models:
+#       - name: "gemini-4-argon"
+#         alias: "vertex-gemini-4"
 
 # Home-authoritative distributed credential admission. Nodes use cumulative
 # release sequences and reclaim stale leases after a heartbeat timeout.
@@ -239,7 +266,7 @@ routing:
   # X-Session-ID, Session_id (Codex),
   # X-Client-Request-Id (PI), metadata.user_id, prompt_cache_key,
   # conversation_id, or first few messages hash.
-  # Automatic failover is always enabled when bound auth becomes unavailable.
+  # Failover is enabled when the bound auth becomes unavailable.
   # With session-affinity enabled, new sessions are assigned by
   # round-robin across same-priority auth files, then remain sticky for the TTL.
   session-affinity: true # default: false
@@ -247,6 +274,13 @@ routing:
   session-affinity-ttl: "1h"
   # Apply parent-session affinity to Merkle LCP forks and subagents.
   session-affinity-subagents: true
+  # Controls when an established session moves to the failover credential.
+  # "any" (default): any credential failure moves the binding.
+  # "quota": transient 408/5xx failures fail over for one request while the session
+  # stays bound; quota/auth failures (401/402/403/404/429, invalid_grant) move it.
+  # "never": keep the binding for all failures and return an error instead of
+  # silently routing the session to another credential.
+  session-affinity-rebind-on: "any"
   # How long previous_response_id-to-auth bindings are retained. Default: 2h
   previous-response-affinity-ttl: "2h"
   # Maximum number of previous_response_id bindings kept in process memory.
@@ -275,6 +309,7 @@ image-stream-data-interval-timeout-seconds: 0
 # streaming:
 #   keepalive-seconds: 15   # Default: 0 (disabled). <= 0 disables keep-alives.
 #   bootstrap-retries: 1    # Default: 0 (disabled). Retries before first byte is sent.
+#   send-keepalive-before-ft: false # Default: false. Emit SSE heartbeats while waiting for the first token.
 
 # Server-side resource limits and backpressure. Defaults preserve legacy
 # unlimited behavior. Set max-in-flight-requests in production to prevent a
@@ -300,6 +335,10 @@ image-stream-data-interval-timeout-seconds: 0
 #       X-Custom-Header: "custom-value"
 #     proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
 #     # proxy-url: "direct" # optional: explicit direct connect for this credential
+#     connection-pool: # optional: isolated reusable upstream transport for this key
+#       enabled: true # omitted inside the block means true; false opts out
+#       idle-conn-timeout: "5m" # default: 2m; <= 0 disables keep-alives
+#       max-idle-conns-per-host: 128 # default: 128; <= 0 disables keep-alives
 #     models:
 #       - name: "gpt-5-codex"   # upstream model name
 #         alias: "codex-latest" # client alias mapped to the upstream model
@@ -325,6 +364,10 @@ image-stream-data-interval-timeout-seconds: 0
 #       X-Custom-Header: "custom-value"
 #     proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
 #     # proxy-url: "direct" # optional: explicit direct connect for this credential
+#     connection-pool: # optional: isolated reusable upstream transport for this key
+#       enabled: true
+#       idle-conn-timeout: "5m"
+#       max-idle-conns-per-host: 128
 #     models:
 #       - name: "claude-3-5-sonnet-20241022" # upstream model name
 #         alias: "claude-sonnet-latest"      # client alias mapped to the upstream model
@@ -361,13 +404,12 @@ image-stream-data-interval-timeout-seconds: 0
 #   timeout: "600"
 #   stabilize-device-profile: false  # optional, default false; set true to enable per-auth/API-key fingerprint pinning
 
-# Default headers for Codex requests.
-# When configured, `user-agent` is used as the fixed Codex UA and overrides
-# generated or credential-provided defaults. It applies to both file-backed/OAuth
-# and codex-api-key Codex requests; `beta-features` only applies to websocket
-# requests for file-backed/OAuth Codex sessions.
+# Default header fallbacks for file-backed/OAuth Codex requests.
+# Existing request headers take precedence; user-agent falls back to the
+# community executor default. API-key requests ignore these OAuth defaults.
+# beta-features applies to WebSocket handshakes.
 # codex-header-defaults:
-#   user-agent: "codex_cli_rs/0.134.0-alpha.3 (Linux; x86_64) xterm-256color"
+#   user-agent: "codex-tui/0.177.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.177.1)"
 #   beta-features: "multi_agent"
 
 # OpenAI compatibility providers
@@ -381,6 +423,10 @@ image-stream-data-interval-timeout-seconds: 0
 #         match: ["maximum_context_length"]
 #         action: "continue"
 #     pool-mode: false # optional: retry any selected provider error 3 times before pooled model/auth fallback
+#     connection-pool: # optional provider default; per-key blocks inherit omitted fields
+#       enabled: true
+#       idle-conn-timeout: "5m"
+#       max-idle-conns-per-host: 128
 #     headers:
 #       X-Custom-Header: "custom-value"
 #     api-key-entries:
@@ -388,6 +434,8 @@ image-stream-data-interval-timeout-seconds: 0
 #         weight: 5 # optional: weighted-round-robin share; omitted defaults to 1; maximum 1,000,000
 #         proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
 #         # proxy-url: "direct" # optional: explicit direct connect for this credential
+#         connection-pool: # optional per-key override of the provider connection-pool block
+#           max-idle-conns-per-host: 64
 #       - api-key: "sk-or-v1-...b781" # without proxy-url
 #     models: # The models supported by the provider.
 #       - name: "moonshotai/kimi-k2:free" # The actual model name.
@@ -407,15 +455,33 @@ image-stream-data-interval-timeout-seconds: 0
 #       - name: "kimi-k2.5"
 #         alias: "claude-opus-4.66"
 
-# Global OAuth model name aliases (per channel)
+# Provider/channel model name aliases
 # These aliases rename model IDs for both model listing and request routing.
-# Supported channels: claude, codex, kimi, xai.
-# NOTE: Aliases do not apply to codex-api-key, claude-api-key, or openai-compatibility.
+# Built-in channels: claude, codex, kimi, xai. Custom OpenAI-compatible provider
+# names may also be used as channels. Built-in API-key entries keep their own
+# per-key model mappings, while per-auth model_aliases take precedence over
+# channel aliases for each selected credential.
+# NOTE: Aliases do not apply to codex-api-key or claude-api-key entries that use
+# their dedicated models mapping.
 # NOTE: Because aliases affect the merged /v1 model list and request routing, overlapping
 # client-visible names can become ambiguous across providers. This build exposes unified /v1
 # protocol surfaces rather than provider-specific routes. For strict backend pinning, use unique
 # aliases/prefixes or avoid overlapping names.
 # You can repeat the same name with different aliases to expose multiple client model names.
+# OAuth auth JSON files can also define credential-specific aliases with
+# "model_aliases" (or "model-aliases"). They apply before selecting a backend and
+# take precedence over channel aliases. Excluded models are applied first, so an
+# alias whose upstream model is excluded is not registered.
+# External OpenAI-compatible providers also inherit unambiguous channel aliases
+# from the auth chain, so their outgoing request model follows the same mapping.
+# Example:
+# {
+#   "type": "codex",
+#   "model_aliases": [
+#     {"name": "gpt-5.6-sol", "alias": "gpt-5.6", "fork": true}
+#   ],
+#   "excluded_models": ["gpt-5.6-terra"]
+# }
 # oauth-model-alias:
 #   claude:
 #     - name: "claude-sonnet-4-5-20250929"
@@ -452,6 +518,8 @@ image-stream-data-interval-timeout-seconds: 0
 #       alias: "grok-latest"
 
 # OAuth provider excluded models
+# Custom OpenAI-compatible provider names may also be used as keys; these rules
+# are applied before aliases when their credentials are registered.
 # oauth-excluded-models:
 #   claude:
 #     - "claude-3-5-haiku-20241022"
@@ -499,6 +567,25 @@ image-stream-data-interval-timeout-seconds: 0
 #           protocol: "codex" # restricts the rule to a specific protocol, options: openai, responses, claude, codex
 #       params: # JSON path (gjson/sjson syntax) -> raw JSON value (strings are used as-is, must be valid JSON)
 #         "response_format": "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"schema\":{\"type\":\"object\"}}}"
+#   replace: # Ordered literal or Go RE2 replacements in existing final-payload text; runs after overrides and before filter.
+#     - models:
+#         - name: "gpt-*"
+#           protocol: "codex"
+#       target:
+#         role: user # system, developer, or user; matches final upstream roles
+#         all: true # or use positions: [1, 2] for one-based role positions
+#       replacements:
+#         - "old phrase": "new phrase"
+#         - pattern: '(?i)tenant-(\d+)'
+#           replacement: 'account-${1}'
+#     - models:
+#         - name: "*"
+#       target:
+#         paths: # Alternative to role/positions/all; edits only existing string nodes.
+#           - 'metadata.description'
+#           - 'tools.#(type=="function")#.description'
+#       replacements:
+#         - "old": "new"
 #   filter: # Filter rules remove specified parameters from the payload.
 #     - models:
 #         - name: "gpt-*" # Supports wildcards (e.g., "gpt-*")

@@ -2,10 +2,11 @@ package executor
 
 import (
 	"net/http"
+	"net/textproto"
+	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
@@ -38,12 +39,6 @@ func codexRemoteCompactionV2Enabled(auth *cliproxyauth.Auth, cfg *config.Config,
 	if value := codexAuthHeaderValue(auth, codexPinnedBetaFeaturesHeader); value != "" {
 		return codexBetaFeaturesContain(value, codexRemoteCompactionV2Feature)
 	}
-	if profile, ok := codexPinnedClientProfileViewForAuth(auth); ok {
-		value := trimHeaderValue(profile.headers, codexPinnedBetaFeaturesHeader)
-		if value != "" {
-			return codexBetaFeaturesContain(value, codexRemoteCompactionV2Feature)
-		}
-	}
 	_, configured := codexHeaderDefaults(cfg, auth)
 	return codexBetaFeaturesContain(configured, codexRemoteCompactionV2Feature)
 }
@@ -69,89 +64,49 @@ func applyCodexHeadersForRequestKind(r *http.Request, auth *cliproxyauth.Auth, t
 	applyCodexHeadersForRequestKindWithGinHeaders(r, auth, token, stream, cfg, requestKind, codexGinHeadersFromContext(r.Context()))
 }
 
+// applyCodexHeadersForRequestKindWithGinHeaders follows the community forwarding
+// policy. Client headers are request-scoped; they never update the credential.
 func applyCodexHeadersForRequestKindWithGinHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, requestKind codexFinalUpstreamRequestKind, ginHeaders http.Header) http.Header {
 	headers := r.Header
-	requestRemoteCompactionV2 := codexRequestRemoteCompactionV2Enabled(headers, ginHeaders)
-	authorization := codexAuthorizationHeaderValue(auth, token)
-	if authorization != "" {
-		codexSetPairedSingleHeaderValues(headers, "Content-Type", "application/json", "Authorization", authorization)
+	headers.Set("Content-Type", "application/json")
+	if authorization := codexAuthorizationHeaderValue(auth, token); authorization != "" {
+		headers.Set("Authorization", authorization)
 	} else {
-		codexSetSingleHeaderValue(headers, "Content-Type", "application/json")
 		headers.Del("Authorization")
 	}
-	apiKeyAuth := codexIsAPIKeyAuth(auth)
-
-	codexPinClientProfileFromFirstRequest(r.Context(), auth, headers, ginHeaders, cfg)
-	codexPreparePinnedClientProfileHeaders(headers, auth)
-	profileHeaders := codexClientProfileSourceHeaders(auth, ginHeaders)
-	cfgUserAgent, cfgBetaFeatures := codexHeaderDefaults(cfg, auth)
-	ensureHeaderWithPriority(headers, profileHeaders, "X-Codex-Beta-Features", cfgBetaFeatures, "")
-	codexEnsureVersionHeader(headers, profileHeaders)
-	codexEnsureHeader(headers, profileHeaders, codexWireHeaderOpenAISubagent, "")
-	codexEnsureHeader(headers, profileHeaders, codexWireHeaderOAIAttestation, "")
-	codexEnsureHeader(headers, ginHeaders, codexHeaderOpenAIOrganization, "")
-	codexEnsureHeader(headers, ginHeaders, codexHeaderOpenAIProject, "")
-	codexEnsureHeader(headers, profileHeaders, "Traceparent", "")
-	codexEnsureHeader(headers, profileHeaders, "Tracestate", "")
-	identity := codexIdentity(headers, profileHeaders, auth, cfgUserAgent, cfg)
-	sessionID := codexEnsureSessionHeaders(headers, ginHeaders, auth, codexSessionHeaderOptions{
-		includeRequestID: requestKind != codexFinalUpstreamCompact,
-	})
-	codexEnsureResponsesIdentityHeaders(headers, ginHeaders)
-	installationID := codexResolvedInstallationID(headers, ginHeaders, auth, cfg)
-	if requestKind == codexFinalUpstreamCompact {
-		codexEnsureCompactTurnMetadataHeader(headers, ginHeaders, codexTurnMetadataDefaults{
-			installationID: installationID,
-			sessionID:      sessionID,
-			threadID:       codexThreadIdentityHeaderValue(headers),
-			turnID:         uuid.NewString(),
-			sandbox:        codexDefaultSandboxTag,
-			windowID:       trimHeaderValue(headers, codexHeaderWindowID),
-			contextID:      codexContextWindowID(trimHeaderValue(headers, codexHeaderWindowID)),
-		})
-		codexEnsureHeader(headers, ginHeaders, codexHeaderTurnState, "")
-	} else {
-		codexEnsureTurnMetadataHeader(headers, ginHeaders, codexTurnMetadataDefaults{
-			installationID: installationID,
-			requestKind:    codexTurnRequestKind,
-			sessionID:      sessionID,
-			threadID:       codexThreadIdentityHeaderValue(headers),
-			turnID:         uuid.NewString(),
-			sandbox:        codexDefaultSandboxTag,
-			windowID:       trimHeaderValue(headers, codexHeaderWindowID),
-			contextID:      codexContextWindowID(trimHeaderValue(headers, codexHeaderWindowID)),
-		})
-		codexEnsureHeader(headers, ginHeaders, codexHeaderTurnState, "")
-		codexEnsureHeader(headers, ginHeaders, codexHeaderInferenceCallID, "")
-	}
-
-	accept := "application/json"
-	if stream {
-		accept = "text/event-stream"
-	}
-	originator := strings.TrimSpace(identity.originator)
-	if originator == "" {
-		codexSetPairedSingleHeaderValues(headers, "User-Agent", identity.userAgent, "Accept", accept)
-		headers.Del("Originator")
-	} else {
-		codexSetTripleSingleHeaderValues(headers, "User-Agent", identity.userAgent, "Accept", accept, "Originator", originator)
-	}
-	if accountID := codexAccountID(auth, apiKeyAuth); accountID != "" {
-		codexSetHeaderCasePreserved(headers, codexHeaderChatGPTAccountID, accountID)
-	}
-	codexEnsureFedramp(headers, profileHeaders, auth, apiKeyAuth)
-	if codexApplyCustomHeadersFromAuth(r, auth) {
-		codexEnsureVersionHeader(headers, nil)
-		if cfgUserAgent != "" {
-			codexSetSingleHeaderValue(headers, "User-Agent", cfgUserAgent)
+	if headerValueCaseInsensitive(headers, "X-Codex-Beta-Features") == "" {
+		if value := headerValueCaseInsensitive(ginHeaders, "X-Codex-Beta-Features"); value != "" {
+			codexSetSingleHeaderValue(headers, "X-Codex-Beta-Features", value)
 		}
 	}
-	if codexIsAgentIdentityAuth(auth) && authorization != "" {
-		codexSetSingleHeaderValue(headers, "Authorization", authorization)
+	for _, key := range []string{"Version", "X-Codex-Turn-Metadata", "X-Codex-Turn-State", "X-Client-Request-Id", "X-Codex-Window-Id", "Thread-Id", "Session-Id", codexWireHeaderOpenAIInternalCodexResponsesLite} {
+		misc.EnsureHeader(headers, ginHeaders, key, "")
 	}
-	codexApplyResidencyHeader(headers, profileHeaders, cfg)
-	codexApplyRequestScopedRemoteCompactionV2(headers, requestRemoteCompactionV2)
-	return profileHeaders
+	ensureMultiValueHeader(headers, ginHeaders, "X-Codex-Exclude")
+	ensureMultiValueHeader(headers, ginHeaders, "X-Codex-Exclude-Stream-Fields")
+	userAgent, _ := codexHeaderDefaults(cfg, auth)
+	ensureHeaderWithConfigPrecedence(headers, ginHeaders, "User-Agent", userAgent, codexUserAgent)
+	if stream {
+		headers.Set("Accept", "text/event-stream")
+	} else {
+		headers.Set("Accept", "application/json")
+	}
+	headers.Set("Connection", "Keep-Alive")
+	if originator := strings.TrimSpace(ginHeaders.Get("Originator")); originator != "" {
+		headers.Set("Originator", originator)
+	} else if !codexIsAPIKeyAuth(auth) {
+		headers.Set("Originator", codexOriginator)
+	}
+	if accountID := codexAccountID(auth, codexIsAPIKeyAuth(auth)); accountID != "" {
+		headers.Set("Chatgpt-Account-Id", accountID)
+	}
+	codexApplyCustomHeadersFromAuth(r, auth)
+	if codexIsAgentIdentityAuth(auth) {
+		if authorization := codexAuthorizationHeaderValue(auth, token); authorization != "" {
+			headers.Set("Authorization", authorization)
+		}
+	}
+	return ginHeaders
 }
 
 func codexRequestRemoteCompactionV2Enabled(headers ...http.Header) bool {
@@ -206,18 +161,6 @@ func trimHeaderValue(h http.Header, key string) string {
 	return strings.TrimSpace(codexHeaderGet(h, key))
 }
 
-func codexSetOriginatorHeader(headers http.Header, originator string) {
-	if headers == nil {
-		return
-	}
-	originator = strings.TrimSpace(originator)
-	if originator == "" {
-		headers.Del("Originator")
-		return
-	}
-	codexSetSingleHeaderValue(headers, "Originator", originator)
-}
-
 func codexApplyResponsesLiteHeader(headers http.Header, baseModel string, auth *cliproxyauth.Auth) {
 	if headers == nil {
 		return
@@ -250,18 +193,53 @@ func codexSetHeaderCasePreserved(headers http.Header, key string, value string) 
 	codexSetSingleHeaderValue(headers, key, value)
 }
 
-func codexEnsureFedramp(target http.Header, source http.Header, auth *cliproxyauth.Auth, apiKeyAuth bool) {
-	if target == nil || apiKeyAuth {
+// ensureMultiValueHeader copies all non-empty values for key from source into
+// target under the canonical header name, preserving repeated header lines.
+func ensureMultiValueHeader(target http.Header, source http.Header, key string) {
+	key = strings.TrimSpace(key)
+	if target == nil || source == nil || key == "" {
 		return
 	}
-	if value := firstNonEmptyHeaderValue(target, source, codexWireHeaderOpenAIFedramp); value != "" {
-		if parsed, ok := codexParseBoolLike(value); ok && parsed {
-			codexSetSingleHeaderValue(target, codexWireHeaderOpenAIFedramp, "true")
+	canonicalKey := textproto.CanonicalMIMEHeaderKey(key)
+	matchingKeys := make([]string, 0, 1)
+	for existingKey := range source {
+		if strings.EqualFold(existingKey, key) {
+			matchingKeys = append(matchingKeys, existingKey)
 		}
+	}
+	if len(matchingKeys) == 0 {
 		return
 	}
-	if codexAuthBoolValue(auth, []string{"fedramp", "openai_fedramp", "x_openai_fedramp", codexHeaderOpenAIFedramp, codexWireHeaderOpenAIFedramp}) {
-		codexSetSingleHeaderValue(target, codexWireHeaderOpenAIFedramp, "true")
+	sort.Slice(matchingKeys, func(i, j int) bool {
+		if matchingKeys[i] == matchingKeys[j] {
+			return false
+		}
+		if matchingKeys[i] == canonicalKey {
+			return true
+		}
+		if matchingKeys[j] == canonicalKey {
+			return false
+		}
+		return matchingKeys[i] < matchingKeys[j]
+	})
+	values := make([]string, 0, len(source[matchingKeys[0]]))
+	for _, existingKey := range matchingKeys {
+		for _, raw := range source[existingKey] {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				values = append(values, trimmed)
+			}
+		}
+	}
+	if len(values) == 0 {
+		return
+	}
+	for existingKey := range target {
+		if strings.EqualFold(existingKey, key) {
+			delete(target, existingKey)
+		}
+	}
+	for _, value := range values {
+		target.Add(canonicalKey, value)
 	}
 }
 
@@ -274,27 +252,6 @@ func codexAccountID(auth *cliproxyauth.Auth, apiKeyAuth bool) string {
 		return ""
 	}
 	return strings.TrimSpace(accountID)
-}
-
-func codexAuthBoolValue(auth *cliproxyauth.Auth, keys []string) bool {
-	if auth == nil {
-		return false
-	}
-	if auth.Attributes != nil {
-		for _, key := range keys {
-			if parsed, ok := codexParseBoolLike(auth.Attributes[key]); ok {
-				return parsed
-			}
-		}
-	}
-	if auth.Metadata != nil {
-		for _, key := range keys {
-			if parsed, ok := codexParseBoolLike(auth.Metadata[key]); ok {
-				return parsed
-			}
-		}
-	}
-	return false
 }
 
 func codexParseBoolLike(value any) (bool, bool) {
@@ -314,265 +271,4 @@ func codexParseBoolLike(value any) (bool, bool) {
 	default:
 		return false, false
 	}
-}
-
-func codexDefaultVersionHeader() string {
-	return misc.CodexCLIVersion
-}
-
-func codexEnsureVersionHeader(target http.Header, source http.Header) {
-	if target == nil {
-		return
-	}
-	version := trimHeaderValue(source, "Version")
-	if version == "" {
-		version = trimHeaderValue(target, "Version")
-	}
-	if codexVersionAtLeast(version, codexDefaultVersionHeader()) {
-		codexSetSingleHeaderValue(target, "Version", version)
-		codexSyncGeneratedUserAgentVersion(target, version)
-		return
-	}
-	version = codexDefaultVersionHeader()
-	codexSetSingleHeaderValue(target, "Version", version)
-	codexSyncGeneratedUserAgentVersion(target, version)
-}
-
-func codexSyncGeneratedUserAgentVersion(headers http.Header, version string) {
-	userAgent := trimHeaderValue(headers, "User-Agent")
-	product, _, ok := codexUserAgentProductVersion(userAgent)
-	if !ok {
-		return
-	}
-	if synced := codexUserAgentForIdentity(userAgent, product, version); synced != userAgent {
-		codexSetSingleHeaderValue(headers, "User-Agent", synced)
-	}
-}
-
-func codexUserAgentForIdentity(userAgent, originator, version string) string {
-	product, _, ok := codexUserAgentProductVersion(userAgent)
-	if !ok || !strings.EqualFold(product, misc.CodexDefaultOriginator) || !codexGeneratedDefaultUserAgent(userAgent) {
-		return userAgent
-	}
-
-	originator = strings.TrimSpace(originator)
-	if originator == "" {
-		originator = product
-	}
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return userAgent
-	}
-	tokenEnd := strings.IndexFunc(userAgent, func(r rune) bool { return r == ' ' || r == '\t' })
-	if tokenEnd < 0 {
-		tokenEnd = len(userAgent)
-	}
-	token := userAgent[:tokenEnd]
-	slash := strings.IndexByte(token, '/')
-	if slash < 0 {
-		return userAgent
-	}
-	return originator + "/" + version + userAgent[tokenEnd:]
-}
-
-type codexParsedVersion struct {
-	major      int
-	minor      int
-	patch      int
-	prerelease string
-}
-
-func codexVersionAtLeast(version, minimum string) bool {
-	version = strings.TrimSpace(version)
-	minimum = strings.TrimSpace(minimum)
-	if version == "" || minimum == "" {
-		return false
-	}
-	if version == minimum {
-		return true
-	}
-	cmp, ok := codexCompareVersions(version, minimum)
-	return ok && cmp >= 0
-}
-
-func codexCompareVersions(left, right string) (int, bool) {
-	leftVersion, okLeft := codexParseVersion(left)
-	rightVersion, okRight := codexParseVersion(right)
-	if !okLeft || !okRight {
-		return 0, false
-	}
-	switch {
-	case leftVersion.major != rightVersion.major:
-		return codexCompareInt(leftVersion.major, rightVersion.major), true
-	case leftVersion.minor != rightVersion.minor:
-		return codexCompareInt(leftVersion.minor, rightVersion.minor), true
-	case leftVersion.patch != rightVersion.patch:
-		return codexCompareInt(leftVersion.patch, rightVersion.patch), true
-	case leftVersion.prerelease != "" && rightVersion.prerelease == "":
-		return -1, true
-	case leftVersion.prerelease == "" && rightVersion.prerelease != "":
-		return 1, true
-	default:
-		return codexComparePrerelease(leftVersion.prerelease, rightVersion.prerelease), true
-	}
-}
-
-func codexParseVersion(version string) (codexParsedVersion, bool) {
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return codexParsedVersion{}, false
-	}
-	if idx := strings.IndexByte(version, '+'); idx >= 0 {
-		version = version[:idx]
-	}
-	parsed := codexParsedVersion{}
-	if idx := strings.IndexByte(version, '-'); idx >= 0 {
-		parsed.prerelease = version[idx+1:]
-		if parsed.prerelease == "" {
-			return codexParsedVersion{}, false
-		}
-		version = version[:idx]
-	}
-	majorText, rest, ok := strings.Cut(version, ".")
-	if !ok {
-		return codexParsedVersion{}, false
-	}
-	minorText, patchText, ok := strings.Cut(rest, ".")
-	if !ok || strings.Contains(patchText, ".") {
-		return codexParsedVersion{}, false
-	}
-
-	major, ok := codexParseVersionPart(majorText)
-	if !ok {
-		return codexParsedVersion{}, false
-	}
-	minor, ok := codexParseVersionPart(minorText)
-	if !ok {
-		return codexParsedVersion{}, false
-	}
-	patch, ok := codexParseVersionPart(patchText)
-	if !ok {
-		return codexParsedVersion{}, false
-	}
-	parsed.major = major
-	parsed.minor = minor
-	parsed.patch = patch
-	return parsed, true
-}
-
-func codexParseVersionPart(part string) (int, bool) {
-	if part == "" {
-		return 0, false
-	}
-	value, err := strconv.Atoi(part)
-	return value, err == nil
-}
-
-func codexComparePrerelease(left, right string) int {
-	if left == right {
-		return 0
-	}
-	for {
-		leftPart, leftRest, leftHasRest := strings.Cut(left, ".")
-		rightPart, rightRest, rightHasRest := strings.Cut(right, ".")
-		if cmp := codexComparePrereleasePart(leftPart, rightPart); cmp != 0 {
-			return cmp
-		}
-		switch {
-		case leftHasRest && rightHasRest:
-			left = leftRest
-			right = rightRest
-		case leftHasRest:
-			return 1
-		case rightHasRest:
-			return -1
-		default:
-			return 0
-		}
-	}
-}
-
-func codexComparePrereleasePart(left, right string) int {
-	leftNumber, leftNumeric := codexParseVersionPart(left)
-	rightNumber, rightNumeric := codexParseVersionPart(right)
-	switch {
-	case leftNumeric && rightNumeric:
-		return codexCompareInt(leftNumber, rightNumber)
-	case leftNumeric:
-		return -1
-	case rightNumeric:
-		return 1
-	case left > right:
-		return 1
-	case left < right:
-		return -1
-	default:
-		return 0
-	}
-}
-
-func codexCompareInt(left, right int) int {
-	switch {
-	case left > right:
-		return 1
-	case left < right:
-		return -1
-	default:
-		return 0
-	}
-}
-
-// codexOriginatorFor resolves the originator value for the given config,
-// honouring config > env > built-in default.
-func codexOriginatorFor(cfg *config.Config) string {
-	configured := ""
-	if cfg != nil {
-		configured = cfg.CodexHeaderDefaults.Originator
-	}
-	return misc.ResolveCodexOriginator(configured)
-}
-
-// codexResidencyFor resolves the residency header value; empty means "do not
-// send" (matches codex-rs behaviour).
-func codexResidencyFor(cfg *config.Config) string {
-	configured := ""
-	if cfg != nil {
-		configured = cfg.CodexHeaderDefaults.Residency
-	}
-	return misc.ResolveCodexResidency(configured)
-}
-
-func codexApplyResidencyHeader(headers http.Header, profileHeaders http.Header, cfg *config.Config) {
-	if residency := codexResidencyFor(cfg); residency != "" {
-		codexSetSingleHeaderValue(headers, misc.CodexResidencyHeader, residency)
-	} else if residency := trimHeaderValue(profileHeaders, misc.CodexResidencyHeader); residency != "" {
-		codexSetSingleHeaderValue(headers, misc.CodexResidencyHeader, residency)
-	}
-}
-
-func codexAuthUserAgent(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		if ua := strings.TrimSpace(auth.Attributes["header:User-Agent"]); ua != "" {
-			return ua
-		}
-		if ua := strings.TrimSpace(auth.Attributes["user_agent"]); ua != "" {
-			return ua
-		}
-		if ua := strings.TrimSpace(auth.Attributes["user-agent"]); ua != "" {
-			return ua
-		}
-	}
-	if auth.Metadata == nil {
-		return ""
-	}
-	if ua, ok := auth.Metadata["user_agent"].(string); ok && strings.TrimSpace(ua) != "" {
-		return strings.TrimSpace(ua)
-	}
-	if ua, ok := auth.Metadata["user-agent"].(string); ok && strings.TrimSpace(ua) != "" {
-		return strings.TrimSpace(ua)
-	}
-	return ""
 }

@@ -45,7 +45,7 @@ func TestWriteCodexClientModelsResponseProvidesStableETagAndSupportsRevalidation
 }
 
 func TestCodexClientModelsResponsePreservesOfficialServiceTiers(t *testing.T) {
-	response := CodexClientModelsResponse([]map[string]any{{"id": "gpt-5.4"}})
+	response := CodexClientModelsResponse([]map[string]any{{"id": "gpt-6.3-astra"}})
 	models, ok := response["models"].([]map[string]any)
 	if !ok || len(models) != 1 {
 		t.Fatalf("models = %#v, want one model", response["models"])
@@ -73,8 +73,8 @@ func TestCodexClientModelsResponseUsesOfficialGPT6AstraTemplate(t *testing.T) {
 	if got := stringModelValue(model, "slug"); got != "gpt-6-astra" {
 		t.Fatalf("slug = %q, want gpt-6-astra", got)
 	}
-	if got := stringModelValue(model, "shell_type"); got != "unified_exec" {
-		t.Fatalf("shell_type = %q, want unified_exec", got)
+	if got := stringModelValue(model, "shell_type"); got != "shell_command" {
+		t.Fatalf("shell_type = %q, want shell_command", got)
 	}
 	if got := stringModelValue(model, "visibility"); got != "list" {
 		t.Fatalf("visibility = %q, want list", got)
@@ -84,6 +84,58 @@ func TestCodexClientModelsResponseUsesOfficialGPT6AstraTemplate(t *testing.T) {
 	}
 	if enabled, ok := model["use_responses_lite"].(bool); !ok || !enabled {
 		t.Fatalf("use_responses_lite = %#v, want true", model["use_responses_lite"])
+	}
+}
+
+func TestCodexClientModelsResponseUsesOfficialGPT63AstraTemplate(t *testing.T) {
+	response := CodexClientModelsResponse([]map[string]any{{"id": "gpt-6.3-astra"}})
+	models, ok := response["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", response["models"])
+	}
+	model := models[0]
+	if got := stringModelValue(model, "slug"); got != "gpt-6.3-astra" {
+		t.Fatalf("slug = %q, want gpt-6.3-astra", got)
+	}
+	if got := stringModelValue(model, "display_name"); got != "GPT-6.3-Astra" {
+		t.Fatalf("display_name = %q, want GPT-6.3-Astra", got)
+	}
+	if got := stringModelValue(model, "default_reasoning_level"); got != "medium" {
+		t.Fatalf("default_reasoning_level = %q, want medium", got)
+	}
+	if got := stringModelValue(model, "visibility"); got != "list" {
+		t.Fatalf("visibility = %q, want list", got)
+	}
+	if enabled, ok := model["prefer_websockets"].(bool); !ok || !enabled {
+		t.Fatalf("prefer_websockets = %#v, want true", model["prefer_websockets"])
+	}
+	if enabled, ok := model["use_responses_lite"].(bool); !ok || !enabled {
+		t.Fatalf("use_responses_lite = %#v, want true", model["use_responses_lite"])
+	}
+}
+
+func TestCodexClientModelsResponseUsesOfficialGPT61TerraTemplate(t *testing.T) {
+	response := CodexClientModelsResponse([]map[string]any{{"id": "gpt-6.1-terra"}})
+	models, ok := response["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", response["models"])
+	}
+	model := models[0]
+	if got := stringModelValue(model, "slug"); got != "gpt-6.1-terra" {
+		t.Fatalf("slug = %q, want gpt-6.1-terra", got)
+	}
+	if got := stringModelValue(model, "display_name"); got != "GPT-6.1 Terra" {
+		t.Fatalf("display_name = %q, want GPT-6.1 Terra", got)
+	}
+	if got := stringModelValue(model, "visibility"); got != "list" {
+		t.Fatalf("visibility = %q, want list", got)
+	}
+	if supported, ok := model["supported_in_api"].(bool); !ok || !supported {
+		t.Fatalf("supported_in_api = %#v, want true", model["supported_in_api"])
+	}
+	plans, ok := model["available_in_plans"].([]any)
+	if !ok || len(plans) == 0 {
+		t.Fatalf("available_in_plans = %#v, want non-empty plan list", model["available_in_plans"])
 	}
 }
 

@@ -63,7 +63,27 @@ func isCredentialFailoverFailure(err error) bool {
 	// carry selected-auth/session metadata. Treating it as a failover failure
 	// clears that binding so the next eligible auth file can be selected rather
 	// than retrying the same unsupported account.
-	return isModelSupportError(err) || isUsageLimitExhaustedFailure(err)
+	return isModelSupportError(err) || isUsageLimitExhaustedFailure(err) || isAuthFileServerOverloadedFailure(err)
+}
+
+func isAuthFileServerOverloadedFailure(err error) bool {
+	if err == nil || statusCodeFromError(err) != http.StatusServiceUnavailable {
+		return false
+	}
+	return isAuthFileServerOverloadedMessage(err.Error())
+}
+
+func isAuthFileServerOverloadedResultError(err *Error) bool {
+	if err == nil || statusCodeFromResult(err) != http.StatusServiceUnavailable {
+		return false
+	}
+	return isAuthFileServerOverloadedMessage(err.Message)
+}
+
+func isAuthFileServerOverloadedMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "our servers are currently overloaded") &&
+		strings.Contains(lower, "please try again later")
 }
 
 // isUsageLimitExhaustedFailure recognizes the quota-exhaustion response that

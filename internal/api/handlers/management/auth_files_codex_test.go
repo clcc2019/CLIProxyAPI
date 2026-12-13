@@ -77,12 +77,12 @@ func TestCodexLoginRequestUserAgentRejectsBrowserHeader(t *testing.T) {
 	}
 }
 
-func TestCodexUsageDefaultUserAgentUsesCurrentCodexFingerprint(t *testing.T) {
+func TestCodexUsageDefaultUserAgentUsesCommunityFallback(t *testing.T) {
 	if got := codexUsageUserAgent; got != misc.CodexCLIUserAgent {
 		t.Fatalf("codexUsageUserAgent = %q, want %q", got, misc.CodexCLIUserAgent)
 	}
-	if !strings.Contains(codexUsageUserAgent, "/"+misc.CodexCLIVersion+" ") {
-		t.Fatalf("codexUsageUserAgent = %q, missing current Codex version %q", codexUsageUserAgent, misc.CodexCLIVersion)
+	if !strings.Contains(codexUsageUserAgent, "codex-tui/"+misc.CodexCLIVersion+" ") {
+		t.Fatalf("codexUsageUserAgent = %q, want community fallback", codexUsageUserAgent)
 	}
 }
 

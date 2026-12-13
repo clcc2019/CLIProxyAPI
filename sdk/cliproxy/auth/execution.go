@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/logging"
@@ -129,6 +130,7 @@ type mixedExecutionState struct {
 	homeMode            bool
 	homeAuthCount       int
 	disableModelAlias   bool
+	fileLease           *authInFlightLease
 }
 
 type preparedMixedCredential struct {
@@ -167,14 +169,27 @@ func (state *mixedExecutionState) close() {
 	if state == nil {
 		return
 	}
+	state.fileLease.Close()
 	releaseAuthIDSet(state.tried)
 	releaseAuthIDSet(state.attempted)
 	state.tried = nil
 	state.attempted = nil
 }
 
+func authFileBusyError() error {
+	return wrapRequestStopError(&Error{
+		Code:       "auth_file_concurrency_exceeded",
+		Message:    "authentication file concurrency limit reached",
+		Retryable:  true,
+		HTTPStatus: http.StatusTooManyRequests,
+	})
+}
+
 func (state *mixedExecutionState) nextCredential(m *Manager, policy mixedExecutionPolicy) (*preparedMixedCredential, error) {
+	fileBusy := false
 	for {
+		state.fileLease.Close()
+		state.fileLease = nil
 		if shouldStopCredentialFailover(state.homeMode, state.maxRetryCredentials, state.attempted, state.lastErr, state.opts) {
 			return nil, m.credentialRetryLimitReachedError(state.ctx, policy.retryLabel, state.providers, state.routeModel, state.opts, state.maxRetryCredentials, state.attempted, state.lastErr)
 		}
@@ -211,17 +226,44 @@ func (state *mixedExecutionState) nextCredential(m *Manager, policy mixedExecuti
 			auth, executor, provider, errPick = m.pickNextMixed(state.ctx, state.providers, state.routeModel, fallbackPickOpts, state.tried)
 		}
 		if errPick != nil {
+			if fileBusy && state.lastErr == nil && (isRecoverableAffinityPickError(errPick) || isSessionAffinityBoundError(errPick)) {
+				return nil, authFileBusyError()
+			}
 			if shouldReturnLastErrorOnPickFailure(state.homeMode, state.lastErr, errPick) {
 				return nil, state.lastErr
 			}
 			return nil, errPick
 		}
 
+		state.tried[auth.ID] = struct{}{}
+		models, pooled := m.preparedExecutionModels(auth, state.routeModel, state.disableModelAlias)
+		if len(models) == 0 {
+			continue
+		}
+		// Home dispatch manages its own distributed leases. Local file projections,
+		// including Gemini virtual credentials, carry the backing file's path.
+		if path := authFilePathForRemoval(auth); !state.homeMode && path != "" {
+			path = filepath.Clean(path)
+			if !filepath.IsAbs(path) {
+				if absolute, err := filepath.Abs(path); err == nil {
+					path = absolute
+				}
+			}
+			key := AuthFileIDForPath(path, "")
+			limit := m.runtimeConfigSnapshot().EffectiveAuthFileMaxConcurrency()
+			state.fileLease = tryBeginInFlight(&m.authFileInFlightCounts, key, int64(limit))
+			if state.fileLease == nil {
+				if pinnedAuthIDFromMetadata(pickOpts.Metadata) == auth.ID {
+					return nil, authFileBusyError()
+				}
+				fileBusy = true
+				continue
+			}
+		}
 		if log.IsLevelEnabled(log.DebugLevel) {
 			debugLogAuthSelection(logEntryWithRequestID(state.ctx), auth, provider, state.req.Model)
 		}
 		publishSelectedAuthMetadata(state.opts.Metadata, auth.ID)
-		state.tried[auth.ID] = struct{}{}
 
 		execCtx := state.ctx
 		execCtx = withExecutionAuthPrincipal(execCtx, auth)
@@ -232,10 +274,6 @@ func (state *mixedExecutionState) nextCredential(m *Manager, policy mixedExecuti
 		if policy.prepareResponseContext {
 			execCtx = contextWithRequestedModelAlias(execCtx, state.opts, state.routeModel)
 			execCtx = policy.responseMode.withExecutionCallbacks(execCtx, m)
-		}
-		models, pooled := m.preparedExecutionModels(auth, state.routeModel, state.disableModelAlias)
-		if len(models) == 0 {
-			continue
 		}
 		state.attempted[auth.ID] = struct{}{}
 		prepareStartedAt := time.Now()
@@ -382,6 +420,7 @@ func (m *Manager) executeResponseMixedOnce(ctx context.Context, providers []stri
 					stopModelLoop = true
 					break
 				}
+				executionCtx := m.withExecutionSeq(credential.ctx)
 				lease := m.beginAuthInFlight(credential.auth.ID)
 				resp, errExec := func() (cliproxyexecutor.Response, error) {
 					defer releaseAdmission()
@@ -391,10 +430,10 @@ func (m *Manager) executeResponseMixedOnce(ctx context.Context, providers []stri
 							panic(r)
 						}
 					}()
-					return mode.execute(credential.ctx, credential.executor, credential.auth, execReq, state.opts)
+					return mode.execute(executionCtx, credential.executor, credential.auth, execReq, state.opts)
 				}()
 				lease.Close()
-				result := Result{AuthID: credential.auth.ID, Provider: credential.provider, Model: resultModel, Success: errExec == nil}
+				result := Result{AuthID: credential.auth.ID, Provider: credential.provider, Model: resultModel, Success: errExec == nil, ExecutionSeq: executionCtx.Value(executionSeqContextKey{}).(uint64)}
 				if errExec != nil {
 					if errCtx := credential.ctx.Err(); errCtx != nil {
 						if credential.homeScope != nil {
@@ -494,6 +533,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			state.routeModel,
 			credential.models,
 			credential.pooled,
+			state.fileLease,
 		)
 		if errStream != nil {
 			if credential.homeScope != nil {

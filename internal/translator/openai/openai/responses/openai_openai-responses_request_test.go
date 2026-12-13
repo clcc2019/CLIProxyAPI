@@ -189,3 +189,13 @@ func BenchmarkNormalizeReasoningEffort(b *testing.B) {
 		}
 	}
 }
+
+func TestConvertOpenAIResponsesRequestToChatDefaultsEmptyFunctionArguments(t *testing.T) {
+	for _, argumentsField := range []string{"", `,"arguments":""`} {
+		raw := []byte(`{"input":[{"type":"function_call","call_id":"call_1","name":"ping"` + argumentsField + `},{"type":"function_call_output","call_id":"call_1","output":"pong"}]}`)
+		out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("gpt-4o", raw, false)
+		if got := gjson.GetBytes(out, "messages.0.tool_calls.0.function.arguments").String(); got != "{}" {
+			t.Fatalf("argumentsField=%q function.arguments = %q: %s", argumentsField, got, out)
+		}
+	}
+}

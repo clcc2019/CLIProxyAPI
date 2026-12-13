@@ -67,6 +67,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	if cfg.MaxRetryCredentials < 0 {
 		cfg.MaxRetryCredentials = 0
 	}
+	cfg.AuthFileMaxConcurrency = cfg.EffectiveAuthFileMaxConcurrency()
 	cfg.CredentialConcurrency = cfg.CredentialConcurrency.WithDefaults()
 	if err := ValidateCredentialConcurrency(cfg.CredentialConcurrency); err != nil {
 		return nil, err
@@ -77,6 +78,7 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 
 	// Apply the same sanitization pipeline.
 	cfg.SanitizeGeminiKeys()
+	cfg.SanitizeInteractionsKeys()
 	cfg.SanitizeVertexCompatKeys()
 	cfg.SanitizeCodexKeys()
 	cfg.SanitizeCodexHeaderDefaults()
@@ -85,7 +87,6 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	cfg.SanitizeOpenAICompatibility()
 	cfg.OAuthExcludedModels = NormalizeOAuthExcludedModels(cfg.OAuthExcludedModels)
 	cfg.SanitizeOAuthModelAlias()
-	cfg.SanitizeModelAliases()
 	cfg.SanitizePayloadRules()
 	if err := cfg.ValidateCredentialWeights(); err != nil {
 		return nil, err

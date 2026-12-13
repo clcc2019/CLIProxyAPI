@@ -761,6 +761,17 @@ func TestUsageReporterBuildRecordIncludesReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestUsageReporterSetReasoningEffortOverridesRecord(t *testing.T) {
+	ctx := usage.WithReasoningEffort(context.Background(), "low")
+	reporter := NewUsageReporter(ctx, "codex", "gpt-6.3-astra", nil)
+	reporter.SetReasoningEffort(" High ")
+
+	record := reporter.buildRecord(usage.Detail{TotalTokens: 3}, false)
+	if record.ReasoningEffort != "high" {
+		t.Fatalf("reasoning effort = %q, want high", record.ReasoningEffort)
+	}
+}
+
 func TestUsageReporterBuildAdditionalModelRecordSkipsZeroTokens(t *testing.T) {
 	reporter := &UsageReporter{
 		provider:    "codex",

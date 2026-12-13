@@ -4,26 +4,13 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 )
 
-// codexUserAgent is the default User-Agent string used when no explicit
-// client-, config-, or auth-file-provided value is available. It is built
-// dynamically at startup by misc.BuildCodexUserAgent so the proxy emits a
-// plausible fingerprint for the actual host OS/arch/terminal rather than a
-// hard-coded Linux string.
-var codexUserAgent = misc.CodexCLIUserAgent
-
+// Defaults from the community request executor; independent of the proxy host.
+const codexUserAgent = misc.CodexCLIUserAgent
 const codexOriginator = misc.CodexCLIOriginator
-
-type codexRequestIdentity struct {
-	userAgent  string
-	originator string
-}
 
 func codexIsAPIKeyAuth(auth *cliproxyauth.Auth) bool {
 	if auth == nil || auth.Attributes == nil {
@@ -100,159 +87,6 @@ func codexMetadataHasOAuthIdentity(metadata map[string]any) bool {
 	) != ""
 }
 
-func codexResolvedUserAgent(target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config) string {
-	return codexResolvedIdentity(target, source, auth, cfg).userAgent
-}
-
-func codexResolvedOriginator(target http.Header, source http.Header, auth *cliproxyauth.Auth) string {
-	return codexResolvedIdentity(target, source, auth, nil).originator
-}
-
-func codexResolvedIdentity(target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config) codexRequestIdentity {
-	userAgent, _ := codexHeaderDefaults(cfg, auth)
-	return codexIdentity(target, source, auth, userAgent, cfg)
-}
-
-func codexIdentity(target http.Header, source http.Header, auth *cliproxyauth.Auth, userAgent string, cfg *config.Config) codexRequestIdentity {
-	identity := codexRequestIdentity{
-		originator: codexResolvedOriginatorValue(target, source, auth, codexOriginatorFor(cfg)),
-	}
-	userAgent = strings.TrimSpace(userAgent)
-	authUserAgent := codexAuthUserAgent(auth)
-	if codexGeneratedDefaultUserAgent(authUserAgent) {
-		authUserAgent = ""
-	}
-	switch {
-	case userAgent != "":
-		identity.userAgent = userAgent
-	case authUserAgent != "":
-		identity.userAgent = authUserAgent
-	default:
-		if targetUserAgent := trimHeaderValue(target, "User-Agent"); targetUserAgent != "" {
-			identity.userAgent = targetUserAgent
-		} else if sourceUserAgent := trimHeaderValue(source, "User-Agent"); sourceUserAgent != "" {
-			identity.userAgent = sourceUserAgent
-		} else {
-			identity.userAgent = misc.CodexCLIUserAgentWithOriginator(identity.originator)
-		}
-	}
-	version := firstNonEmptyHeaderValue(target, source, "Version")
-	if version == "" {
-		version = codexDefaultVersionHeader()
-	}
-	identity.userAgent = codexUserAgentForIdentity(identity.userAgent, identity.originator, version)
-	return identity
-}
-
-func codexResolvedOriginatorValue(target http.Header, source http.Header, auth *cliproxyauth.Auth, defaultOriginator string) string {
-	if authOriginator := codexAuthOriginator(auth); authOriginator != "" {
-		if !codexGeneratedDefaultOriginator(auth, authOriginator) {
-			return authOriginator
-		}
-	}
-	defaultOriginator = strings.TrimSpace(defaultOriginator)
-	if originator := trimHeaderValue(target, "Originator"); originator != "" {
-		if !codexGeneratedDefaultOriginator(auth, originator) || strings.EqualFold(originator, defaultOriginator) {
-			return originator
-		}
-	}
-	if originator := trimHeaderValue(source, "Originator"); originator != "" {
-		if !codexGeneratedDefaultOriginator(auth, originator) || strings.EqualFold(originator, defaultOriginator) {
-			return originator
-		}
-	}
-	if defaultOriginator != "" {
-		return defaultOriginator
-	}
-	return codexOriginator
-}
-
-func codexAuthOriginator(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		for _, key := range []string{"header:Originator", "originator"} {
-			if originator := strings.TrimSpace(auth.Attributes[key]); originator != "" {
-				return originator
-			}
-		}
-	}
-	if auth.Metadata == nil {
-		return ""
-	}
-	for _, key := range []string{"originator", "Originator"} {
-		if originator, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(originator) != "" {
-			return strings.TrimSpace(originator)
-		}
-	}
-	return ""
-}
-
-type codexSessionHeaderOptions struct {
-	includeRequestID bool
-}
-
-func codexEnsureSessionHeaders(target http.Header, source http.Header, auth *cliproxyauth.Auth, opts codexSessionHeaderOptions) string {
-	if target == nil {
-		return ""
-	}
-	conversationID := firstNonEmptyHeaderValue(target, source, "Conversation_id")
-	threadID := firstNonEmptyHeaderValue(target, source, codexHeaderThreadID)
-	if threadID == "" {
-		threadID = firstNonEmptyHeaderValue(target, source, codexHeaderOfficialThreadID)
-	}
-	if threadID == "" {
-		threadID = firstNonEmptyHeaderValue(target, source, "X-Thread-ID")
-	}
-	if threadID == "" {
-		threadID = conversationID
-	}
-	sessionID := firstNonEmptyHeaderValue(target, source, "Session_id")
-	if sessionID == "" {
-		sessionID = firstNonEmptyHeaderValue(target, source, codexHeaderOfficialSessionID)
-	}
-	if sessionID == "" {
-		sessionID = firstNonEmptyHeaderValue(target, source, "X-Session-ID")
-	}
-	if sessionID == "" {
-		sessionID = conversationID
-	}
-	if sessionID == "" {
-		sessionID = threadID
-	}
-	if sessionID == "" {
-		sessionID = codexTurnMetadataSessionID(target, source)
-	}
-	if sessionID == "" {
-		if apiKey, _ := codexCreds(auth); strings.TrimSpace(apiKey) != "" {
-			sessionID = helps.CachedSessionID(apiKey)
-		} else {
-			sessionID = uuid.NewString()
-		}
-	}
-	if threadID == "" {
-		threadID = sessionID
-	}
-
-	requestID := firstNonEmptyHeaderValue(target, source, "X-Client-Request-Id")
-	if opts.includeRequestID && requestID == "" {
-		requestID = threadID
-	}
-	if opts.includeRequestID && requestID == "" {
-		requestID = conversationID
-	}
-	if opts.includeRequestID && requestID == "" {
-		requestID = sessionID
-	}
-	codexSetSessionIdentityHeaders(target, sessionID, threadID, requestID)
-	if requestID == "" {
-		target.Del("X-Client-Request-Id")
-	}
-	target.Del("Conversation_id")
-	return sessionID
-}
-
 func codexSetSessionIdentityHeaders(target http.Header, sessionID string, threadID string, requestID string) {
 	if target == nil {
 		return
@@ -280,7 +114,7 @@ func codexSetSessionIdentityHeaders(target http.Header, sessionID string, thread
 // (window IDs, cache keys, and metadata) does not depend on removed legacy
 // headers.
 func codexSessionIdentityHeaderValue(headers http.Header) string {
-	for _, key := range []string{codexHeaderOfficialSessionID, codexHeaderSessionID, "X-Session-ID"} {
+	for _, key := range []string{codexHeaderOfficialSessionID, codexHeaderSessionID, "session_id", "X-Session-ID"} {
 		if value := strings.TrimSpace(codexHeaderGet(headers, key)); value != "" {
 			return value
 		}

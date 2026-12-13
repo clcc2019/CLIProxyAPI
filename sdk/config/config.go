@@ -23,7 +23,6 @@ type TLSConfig = internalconfig.TLSConfig
 type RemoteManagement = internalconfig.RemoteManagement
 type RedisConfig = internalconfig.RedisConfig
 type OAuthModelAlias = internalconfig.OAuthModelAlias
-type ModelAlias = internalconfig.ModelAlias
 type PayloadConfig = internalconfig.PayloadConfig
 type PayloadRule = internalconfig.PayloadRule
 type PayloadFilterRule = internalconfig.PayloadFilterRule

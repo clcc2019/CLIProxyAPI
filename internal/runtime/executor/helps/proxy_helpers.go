@@ -73,6 +73,16 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	}
 
 	proxyURL := resolvedProxyURLWithAuthProxy(cfg, authProxy)
+	if contextRT != nil && proxyURL == "" {
+		return contextHTTPClient(contextRT, pool, timeout)
+	}
+	if transport, key, pooled := perAuthPooledTransport(auth, proxyURL); pooled && transport != nil {
+		if pool != nil {
+			transport = cachedCustomCATransport("auth:"+key, transport, pool)
+			return cachedHTTPClient("auth-ca:"+key+":"+customRootCAPoolKey(pool), transport, timeout)
+		}
+		return cachedHTTPClient("auth:"+key, transport, timeout)
+	}
 	if proxyURL != "" {
 		transport := cachedProxyTransport(proxyURL)
 		if transport != nil {

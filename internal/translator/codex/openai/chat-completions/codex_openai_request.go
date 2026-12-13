@@ -8,6 +8,7 @@ package chat_completions
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	codexcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/common"
@@ -52,6 +53,9 @@ func ConvertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 	originalToolNameMap := buildOriginalToolNameMap(tools)
 	toolKindByName := buildCodexChatToolKindMap(tools, originalToolNameMap)
 	toolKindByCallID := map[string]codexChatToolCallKind{}
+	ambiguousToolCallIDs := codexAmbiguousExplicitToolCallIDs(gjson.GetBytes(rawJSON, "messages"))
+	consumedToolCallIDs := map[string]struct{}{}
+	var batchToolCallIDs []string
 
 	messages := gjson.GetBytes(rawJSON, "messages")
 	if messages.IsArray() {
@@ -61,9 +65,10 @@ func ConvertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 			role := m.Get("role").String()
 
 			if role == "tool" {
-				appendCodexToolOutput(&out.Input, m, toolKindByCallID)
+				appendCodexToolOutput(&out.Input, m, toolKindByCallID, ambiguousToolCallIDs, consumedToolCallIDs, batchToolCallIDs)
 				continue
 			}
+			batchToolCallIDs = nil
 
 			msg := codexMessage{
 				Type:    "message",
@@ -78,7 +83,7 @@ func ConvertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 			}
 
 			if role == "assistant" {
-				appendCodexAssistantToolCalls(&out.Input, m.Get("tool_calls"), originalToolNameMap, toolKindByName, toolKindByCallID)
+				batchToolCallIDs = appendCodexAssistantToolCalls(&out.Input, m.Get("tool_calls"), originalToolNameMap, toolKindByName, toolKindByCallID, ambiguousToolCallIDs, i)
 			}
 		}
 	}
@@ -227,6 +232,16 @@ type codexFileContent struct {
 	FileData string `json:"file_data,omitempty"`
 	FileURL  string `json:"file_url,omitempty"`
 	Filename string `json:"filename,omitempty"`
+}
+
+type codexInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format,omitempty"`
+}
+
+type codexInputAudioContent struct {
+	Type       string          `json:"type"`
+	InputAudio codexInputAudio `json:"input_audio"`
 }
 
 type codexFunctionCall struct {
@@ -435,6 +450,21 @@ func appendCodexMessageContent(parts *[]any, role string, content gjson.Result) 
 				FileData: fileData,
 				Filename: it.Get("file.filename").String(),
 			})
+		case "input_audio":
+			if role != "user" {
+				continue
+			}
+			audioData := it.Get("input_audio.data").String()
+			if audioData == "" {
+				continue
+			}
+			*parts = append(*parts, codexInputAudioContent{
+				Type: "input_audio",
+				InputAudio: codexInputAudio{
+					Data:   audioData,
+					Format: it.Get("input_audio.format").String(),
+				},
+			})
 		}
 	}
 }
@@ -508,24 +538,29 @@ func codexToolOutputPart(item gjson.Result) (any, bool) {
 	}
 }
 
-func appendCodexAssistantToolCalls(input *[]any, toolCalls gjson.Result, originalToolNameMap map[string]string, toolKindByName map[string]codexChatToolCallKind, toolKindByCallID map[string]codexChatToolCallKind) {
+func appendCodexAssistantToolCalls(input *[]any, toolCalls gjson.Result, originalToolNameMap map[string]string, toolKindByName map[string]codexChatToolCallKind, toolKindByCallID map[string]codexChatToolCallKind, ambiguousToolCallIDs map[string]struct{}, messageIndex int) []string {
 	if !toolCalls.Exists() || !toolCalls.IsArray() {
-		return
+		return nil
 	}
 
 	callItems := toolCalls.Array()
+	batchCallIDs := make([]string, 0, len(callItems))
 	for i := 0; i < len(callItems); i++ {
 		tc := callItems[i]
 		name, arguments, ok := codexChatToolCallNameArguments(tc)
 		if !ok {
 			continue
 		}
-		callID := tc.Get("id").String()
+		callID := strings.TrimSpace(tc.Get("id").String())
+		if callID == "" {
+			callID = fmt.Sprintf("call_missing_%d_%d", messageIndex, i)
+		}
+		batchCallIDs = append(batchCallIDs, callID)
 		kind := codexChatToolKind(name, tc.Get("type").String(), toolKindByName, originalToolNameMap)
 		if kind.Name == "" {
 			kind.Name = name
 		}
-		if callID != "" {
+		if _, ambiguous := ambiguousToolCallIDs[callID]; !ambiguous {
 			toolKindByCallID[callID] = kind
 		}
 		switch kind.ItemType {
@@ -574,11 +609,31 @@ func appendCodexAssistantToolCalls(input *[]any, toolCalls gjson.Result, origina
 			})
 		}
 	}
+	return batchCallIDs
 }
 
-func appendCodexToolOutput(input *[]any, message gjson.Result, toolKindByCallID map[string]codexChatToolCallKind) {
-	callID := message.Get("tool_call_id").String()
-	kind := toolKindByCallID[callID]
+func appendCodexToolOutput(input *[]any, message gjson.Result, toolKindByCallID map[string]codexChatToolCallKind, ambiguousToolCallIDs map[string]struct{}, consumedToolCallIDs map[string]struct{}, batchToolCallIDs []string) {
+	callID := strings.TrimSpace(message.Get("tool_call_id").String())
+	if callID == "" {
+		if len(batchToolCallIDs) != 1 {
+			return
+		}
+		callID = batchToolCallIDs[0]
+	}
+	if callID == "" {
+		return
+	}
+	if _, ambiguous := ambiguousToolCallIDs[callID]; ambiguous {
+		return
+	}
+	kind, ok := toolKindByCallID[callID]
+	if !ok {
+		return
+	}
+	if _, consumed := consumedToolCallIDs[callID]; consumed {
+		return
+	}
+	consumedToolCallIDs[callID] = struct{}{}
 	switch kind.ItemType {
 	case "custom_tool_call":
 		*input = append(*input, codexCustomToolCallOutput{
@@ -602,6 +657,33 @@ func appendCodexToolOutput(input *[]any, message gjson.Result, toolKindByCallID 
 			Output: codexToolOutputValue(message.Get("content")),
 		})
 	}
+}
+
+func codexAmbiguousExplicitToolCallIDs(messages gjson.Result) map[string]struct{} {
+	counts := map[string]int{}
+	if messages.IsArray() {
+		for _, message := range messages.Array() {
+			if message.Get("role").String() != "assistant" {
+				continue
+			}
+			toolCalls := message.Get("tool_calls")
+			if !toolCalls.IsArray() {
+				continue
+			}
+			for _, toolCall := range toolCalls.Array() {
+				if id := strings.TrimSpace(toolCall.Get("id").String()); id != "" {
+					counts[id]++
+				}
+			}
+		}
+	}
+	ambiguous := make(map[string]struct{})
+	for id, count := range counts {
+		if count > 1 {
+			ambiguous[id] = struct{}{}
+		}
+	}
+	return ambiguous
 }
 
 func codexChatToolCallNameArguments(toolCall gjson.Result) (string, string, bool) {

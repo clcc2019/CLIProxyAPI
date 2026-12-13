@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +94,17 @@ func (w *Watcher) reloadClients(rescanAuth bool, affectedOAuthProviders []string
 			}
 			if auths, ok := w.fileAuthsByPath[path]; ok {
 				scan.authsByPath[path] = auths
+			}
+		}
+		// Keep known membership for incomplete reads, but invalidate its hash so
+		// a later event re-reads the file even when the bytes are unchanged.
+		for path, auths := range w.fileAuthsByPath {
+			if w.scanPathIncomplete(path, scan.revisions.incomplete) {
+				scan.authsByPath[path] = auths
+				delete(scan.hashes, path)
+				if scan.contents != nil {
+					scan.contents[path] = w.lastAuthContents[path]
+				}
 			}
 		}
 		w.lastAuthHashes = scan.hashes
@@ -357,6 +370,7 @@ func (w *Watcher) scanFileClients(cfg *config.Config) fileClientScan {
 	w.clientsMutex.RLock()
 	previous := w.snapshotRevisionsLocked()
 	w.clientsMutex.RUnlock()
+	previous.incomplete = make(map[string]struct{})
 	scan := fileClientScan{
 		revisions:   previous,
 		hashes:      make(map[string]string),
@@ -370,6 +384,7 @@ func (w *Watcher) scanFileClients(cfg *config.Config) fileClientScan {
 	authDir, errResolveAuthDir := util.ResolveAuthDir(cfg.AuthDir)
 	if errResolveAuthDir != nil {
 		log.Errorf("failed to resolve auth directory: %v", errResolveAuthDir)
+		previous.incomplete[cfg.AuthDir] = struct{}{}
 		return scan
 	}
 	if authDir == "" {
@@ -379,6 +394,9 @@ func (w *Watcher) scanFileClients(cfg *config.Config) fileClientScan {
 	entries, errReadDir := os.ReadDir(authDir)
 	if errReadDir != nil {
 		log.Errorf("error reading auth directory: %v", errReadDir)
+		if !errors.Is(errReadDir, fs.ErrNotExist) {
+			previous.incomplete[authDir] = struct{}{}
+		}
 		return scan
 	}
 	sctx := &synthesizer.SynthesisContext{
@@ -399,7 +417,10 @@ func (w *Watcher) scanFileClients(cfg *config.Config) fileClientScan {
 		log.Debugf("processing auth file %d: %s", scan.fileCount, name)
 		fullPath := filepath.Join(authDir, name)
 		data, errReadFile := os.ReadFile(fullPath)
-		if errReadFile != nil || len(data) == 0 {
+		if errReadFile != nil || len(data) == 0 || !json.Valid(data) {
+			if !errors.Is(errReadFile, fs.ErrNotExist) {
+				previous.incomplete[fullPath] = struct{}{}
+			}
 			continue
 		}
 		scan.readable++

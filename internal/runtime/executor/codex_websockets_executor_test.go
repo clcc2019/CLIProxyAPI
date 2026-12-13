@@ -23,7 +23,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
@@ -572,8 +571,8 @@ func TestPrepareCodexWebsocketRequestBuildsSharedRequestState(t *testing.T) {
 	if got := gjson.GetBytes(prepared.wsReqBody, "type").String(); got != "response.create" {
 		t.Fatalf("type = %q, want %q", got, "response.create")
 	}
-	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.x-codex-ws-stream-request-start-ms"); got.String() == "" || got.Int() <= 0 {
-		t.Fatalf("client_metadata.x-codex-ws-stream-request-start-ms = %q, want positive millisecond timestamp; body=%s", got.String(), prepared.wsReqBody)
+	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.x-codex-ws-stream-request-start-ms"); got.Exists() {
+		t.Fatalf("client_metadata.x-codex-ws-stream-request-start-ms = %q, must not be synthesized; body=%s", got.String(), prepared.wsReqBody)
 	}
 	if !bytes.Equal(prepared.wsReqLog.Body, prepared.wsReqBody) {
 		t.Fatal("wsReqLog.Body should match wsReqBody")
@@ -587,14 +586,14 @@ func TestPrepareCodexWebsocketRequestBuildsSharedRequestState(t *testing.T) {
 	if got := prepared.executionSessionID; got != "session-1" {
 		t.Fatalf("executionSessionID = %q, want %q", got, "session-1")
 	}
-	if got := prepared.wsHeaders.Get(codexHeaderOfficialSessionID); got != "session-1" {
+	if got := codexSessionIdentityHeaderValue(prepared.wsHeaders); got != "session-1" {
 		t.Fatalf("%s = %q, want %q", codexHeaderOfficialSessionID, got, "session-1")
 	}
 	if got := prepared.wsHeaders.Get(codexHeaderOfficialThreadID); got != "session-1" {
 		t.Fatalf("%s = %q, want %q", codexHeaderOfficialThreadID, got, "session-1")
 	}
-	if got := prepared.wsHeaders.Get(codexHeaderWindowID); got != "session-1:0" {
-		t.Fatalf("%s = %q, want %q", codexHeaderWindowID, got, "session-1:0")
+	if got := prepared.wsHeaders.Get(codexHeaderWindowID); got != "" {
+		t.Fatalf("%s = %q, want %q", codexHeaderWindowID, got, "")
 	}
 	if prepared.sess == nil || prepared.sess.sessionID() != "session-1" {
 		t.Fatalf("session = %#v, want session-1", prepared.sess)
@@ -641,7 +640,7 @@ func TestPrepareCodexWebsocketRequestBuildsReusableKeyForPromptCache(t *testing.
 		"auth-1",
 		"wss://chatgpt.com/backend-api/codex/responses",
 		"cache-1",
-		"cache-1:0",
+		"",
 		codexWebsocketProxyPolicyFingerprint(executor.cfg, auth),
 	)
 	if prepared.reuseKey != wantReuseKey {
@@ -705,47 +704,6 @@ func TestPrepareCodexWebsocketRequestReplaysSessionTurnState(t *testing.T) {
 
 	if got := prepared.wsHeaders.Get(codexHeaderTurnState); got != "turn-state-1" {
 		t.Fatalf("%s = %q, want turn-state-1", codexHeaderTurnState, got)
-	}
-}
-
-func TestPrepareCodexWebsocketRequestResetsTurnStateForGeneratedTurnMetadata(t *testing.T) {
-	executor := NewCodexWebsocketsExecutor(nil)
-	executor.store = &codexWebsocketSessionStore{
-		sessions: make(map[string]*codexWebsocketSession),
-		parked:   make(map[string]*codexWebsocketSession),
-	}
-
-	sess := executor.getOrCreateSession("session-1", "")
-	if sess == nil {
-		t.Fatal("expected session to be created")
-	}
-	sess.setTurnStateScope(`{"turn_id":"turn-1"}`)
-	sess.rememberTurnStateHeader(http.Header{codexHeaderTurnState: []string{"turn-state-1"}})
-
-	prepared, err := executor.prepareCodexWebsocketRequest(
-		context.Background(),
-		&cliproxyauth.Auth{ID: "auth-1", Provider: "codex"},
-		cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"input":[]}`)},
-		cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-			Metadata: map[string]any{
-				cliproxyexecutor.ExecutionSessionMetadataKey: "session-1",
-			},
-		},
-		[]byte(`{"model":"gpt-5-codex","input":[]}`),
-		"oauth-token",
-		"https://chatgpt.com/backend-api/codex/responses",
-	)
-	if err != nil {
-		t.Fatalf("prepareCodexWebsocketRequest() error = %v", err)
-	}
-	defer prepared.unlockSession()
-
-	if got := prepared.wsHeaders.Get(codexHeaderTurnState); got != "" {
-		t.Fatalf("%s = %q, want empty for a newly generated turn", codexHeaderTurnState, got)
-	}
-	if got := prepared.sess.currentTurnState(); got != "" {
-		t.Fatalf("session turn state = %q, want empty", got)
 	}
 }
 
@@ -862,10 +820,10 @@ func TestPrepareCodexWebsocketRequestDerivesPromptCacheForOpenAIChat(t *testing.
 	if promptCacheKey == "" {
 		t.Fatalf("prompt_cache_key should be derived for OpenAI chat websocket request: %s", string(prepared.wsReqBody))
 	}
-	if got := prepared.wsHeaders.Get(codexHeaderOfficialSessionID); got != promptCacheKey {
+	if got := codexSessionIdentityHeaderValue(prepared.wsHeaders); got != promptCacheKey {
 		t.Fatalf("Session-Id = %q, want prompt_cache_key %q", got, promptCacheKey)
 	}
-	if !strings.Contains(prepared.reuseKey, "|"+promptCacheKey+"|") {
+	if !strings.Contains(prepared.reuseKey, "|"+promptCacheKey) {
 		t.Fatalf("reuseKey = %q, want to include prompt_cache_key %q", prepared.reuseKey, promptCacheKey)
 	}
 }
@@ -913,13 +871,13 @@ func TestPrepareCodexWebsocketRequestUsesOfficialThreadHeaderForPromptCache(t *t
 	if got := gjson.GetBytes(prepared.wsReqBody, "prompt_cache_key").String(); got != "official-thread" {
 		t.Fatalf("prompt_cache_key = %q, want official-thread; body=%s", got, prepared.wsReqBody)
 	}
-	if got := prepared.wsHeaders.Get(codexHeaderOfficialSessionID); got != "official-session" {
+	if got := codexSessionIdentityHeaderValue(prepared.wsHeaders); got != "official-session" {
 		t.Fatalf("%s = %q, want official-session", codexHeaderOfficialSessionID, got)
 	}
 	if got := prepared.wsHeaders.Get(codexHeaderOfficialThreadID); got != "official-thread" {
 		t.Fatalf("%s = %q, want official-thread", codexHeaderOfficialThreadID, got)
 	}
-	if !strings.HasSuffix(prepared.reuseKey, "|official-thread|official-thread:0") {
+	if !strings.HasSuffix(prepared.reuseKey, "|official-thread") {
 		t.Fatalf("reuseKey = %q, want prompt cache key and window official-thread", prepared.reuseKey)
 	}
 }
@@ -987,7 +945,7 @@ func TestPrepareCodexWebsocketRequestClearsIncrementalStateWhenReuseKeyChanges(t
 		"auth-1",
 		upstreamWSURL,
 		newCacheKey,
-		newCacheKey+":0",
+		"",
 		codexWebsocketProxyPolicyFingerprint(executor.cfg, auth),
 	)
 	if got := prepared.sess.reuseKey(); got != wantReuseKey {
@@ -1141,80 +1099,6 @@ func TestPrepareCodexWebsocketRequestDropsServiceTierByDefault(t *testing.T) {
 	}
 	if got := gjson.GetBytes(prepared.wsReqBody, "service_tier"); got.Exists() {
 		t.Fatalf("websocket request service_tier should be omitted by default: %s", prepared.wsReqBody)
-	}
-}
-
-func TestPrepareCodexWebsocketRequestMarksGenerateFalseAsPrewarm(t *testing.T) {
-	executor := NewCodexWebsocketsExecutor(nil)
-	executor.store = &codexWebsocketSessionStore{
-		sessions: make(map[string]*codexWebsocketSession),
-		parked:   make(map[string]*codexWebsocketSession),
-	}
-	auth := &cliproxyauth.Auth{ID: "auth-1", Provider: "codex"}
-	req := cliproxyexecutor.Request{Model: "gpt-5.4"}
-
-	prepared, err := executor.prepareCodexWebsocketRequest(
-		context.Background(),
-		auth,
-		req,
-		cliproxyexecutor.Options{SourceFormat: "openai-response"},
-		[]byte(`{"model":"gpt-5-codex","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"generate":false}`),
-		"oauth-token",
-		"https://chatgpt.com/backend-api/codex/responses",
-	)
-	if err != nil {
-		t.Fatalf("prepareCodexWebsocketRequest() error = %v", err)
-	}
-	defer prepared.unlockSession()
-
-	turnMetadata := prepared.wsHeaders.Get(codexHeaderTurnMetadata)
-	assertCodexTurnMetadataString(t, turnMetadata, "request_kind", codexPrewarmRequestKind)
-	clientMetadata := gjson.GetBytes(prepared.wsReqBody, "client_metadata."+codexClientMetadataTurnMetadata).String()
-	assertCodexTurnMetadataString(t, clientMetadata, "request_kind", codexPrewarmRequestKind)
-	if got := gjson.GetBytes(prepared.wsReqBody, "generate"); !got.Exists() || got.Bool() {
-		t.Fatalf("generate should remain false on websocket prewarm body: %s", prepared.wsReqBody)
-	}
-	if got := gjson.Get(turnMetadata, "window_id").String(); got == "" || got != gjson.GetBytes(prepared.wsReqBody, "client_metadata."+codexClientMetadataWindowID).String() {
-		t.Fatalf("turn metadata window_id = %q, want client_metadata window id; body=%s", got, prepared.wsReqBody)
-	}
-}
-
-func TestPrepareCodexWebsocketRequestMergesResponsesAPIClientMetadataIntoTurnMetadata(t *testing.T) {
-	executor := NewCodexWebsocketsExecutor(nil)
-	executor.store = &codexWebsocketSessionStore{
-		sessions: make(map[string]*codexWebsocketSession),
-		parked:   make(map[string]*codexWebsocketSession),
-	}
-	auth := &cliproxyauth.Auth{ID: "auth-1", Provider: "codex"}
-	req := cliproxyexecutor.Request{Model: "gpt-5-codex"}
-
-	prepared, err := executor.prepareCodexWebsocketRequest(
-		context.Background(),
-		auth,
-		req,
-		cliproxyexecutor.Options{SourceFormat: "openai-response"},
-		[]byte(`{"model":"gpt-5-codex","prompt_cache_key":"thread-1","input":[],"client_metadata":{"fiber_run_id":"fiber-123","session_id":"client-session","x-codex-installation-id":"client-install"}}`),
-		"oauth-token",
-		"https://chatgpt.com/backend-api/codex/responses",
-	)
-	if err != nil {
-		t.Fatalf("prepareCodexWebsocketRequest() error = %v", err)
-	}
-	defer prepared.unlockSession()
-
-	if got := gjson.GetBytes(prepared.wsReqBody, "prompt_cache_key").String(); got != "thread-1" {
-		t.Fatalf("prompt_cache_key = %q, want thread-1; body=%s", got, prepared.wsReqBody)
-	}
-	if got := gjson.GetBytes(prepared.wsReqBody, "type").String(); got != "response.create" {
-		t.Fatalf("type = %q, want response.create; body=%s", got, prepared.wsReqBody)
-	}
-	turnMetadata := gjson.GetBytes(prepared.wsReqBody, "client_metadata."+codexClientMetadataTurnMetadata).String()
-	assertCodexTurnMetadataString(t, turnMetadata, "fiber_run_id", "fiber-123")
-	if got := gjson.Get(turnMetadata, "session_id").String(); got == "" || got == "client-session" {
-		t.Fatalf("session_id = %q, want generated upstream session isolated from client metadata in %s", got, turnMetadata)
-	}
-	if got := gjson.Get(turnMetadata, codexClientMetadataInstallationID); got.Exists() {
-		t.Fatalf("%s should not be copied into websocket turn metadata: %s", codexClientMetadataInstallationID, turnMetadata)
 	}
 }
 
@@ -1775,11 +1659,11 @@ func TestPrepareCodexWebsocketRequestStripsUnsupportedFinalUpstreamFields(t *tes
 	if got := prepared.wsHeaders.Get("Traceparent"); got != "" {
 		t.Fatalf("Traceparent handshake header = %q, want empty", got)
 	}
-	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.ws_request_header_traceparent").String(); got != "00-test" {
-		t.Fatalf("client_metadata.ws_request_header_traceparent = %q, want 00-test; body=%s", got, prepared.wsReqBody)
+	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.ws_request_header_traceparent").String(); got != "" {
+		t.Fatalf("client_metadata.ws_request_header_traceparent = %q, want empty; body=%s", got, prepared.wsReqBody)
 	}
-	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.ws_request_header_tracestate").String(); got != "state-test" {
-		t.Fatalf("client_metadata.ws_request_header_tracestate = %q, want state-test; body=%s", got, prepared.wsReqBody)
+	if got := gjson.GetBytes(prepared.wsReqBody, "client_metadata.ws_request_header_tracestate").String(); got != "" {
+		t.Fatalf("client_metadata.ws_request_header_tracestate = %q, want empty; body=%s", got, prepared.wsReqBody)
 	}
 }
 
@@ -1895,37 +1779,6 @@ func TestCodexWebsocketsUpstreamDisconnectChanIfExistsDoesNotCreateSession(t *te
 	}
 }
 
-func TestApplyCodexWebsocketHeadersDefaultsToCurrentResponsesBeta(t *testing.T) {
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, nil, "", nil)
-
-	if got := headers.Get("OpenAI-Beta"); got != codexResponsesWebsocketBetaHeaderValue {
-		t.Fatalf("OpenAI-Beta = %s, want %s", got, codexResponsesWebsocketBetaHeaderValue)
-	}
-	if got := headers.Get("User-Agent"); got != misc.CodexCLIUserAgent {
-		t.Fatalf("User-Agent = %s, want %s", got, misc.CodexCLIUserAgent)
-	}
-	if got := headers.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %q, want %q", got, misc.CodexCLIVersion)
-	}
-	if got := headers.Get("x-codex-beta-features"); got != "" {
-		t.Fatalf("x-codex-beta-features = %q, want empty", got)
-	}
-	if got := headers.Get("Originator"); got != misc.CodexDefaultOriginator {
-		t.Fatalf("Originator = %q, want %q", got, misc.CodexDefaultOriginator)
-	}
-	assertGeneratedCodexTurnMetadata(t, headers.Get("X-Codex-Turn-Metadata"))
-	assertCodexTurnMetadataString(t, headers.Get("X-Codex-Turn-Metadata"), "window_id", headers.Get(codexHeaderWindowID))
-	if got := headers.Get(codexHeaderOfficialSessionID); got == "" {
-		t.Fatalf("%s should be generated by default", codexHeaderOfficialSessionID)
-	}
-	if got := headers.Get(codexHeaderOfficialThreadID); got != headers.Get(codexHeaderOfficialSessionID) {
-		t.Fatalf("%s = %q, want %s %q", codexHeaderOfficialThreadID, got, codexHeaderOfficialSessionID, headers.Get(codexHeaderOfficialSessionID))
-	}
-	if got := headers.Get("X-Client-Request-Id"); got != headers.Get(codexHeaderOfficialSessionID) {
-		t.Fatalf("X-Client-Request-Id = %q, want %s %q", got, codexHeaderOfficialSessionID, headers.Get(codexHeaderOfficialSessionID))
-	}
-}
-
 func TestCodexWebsocketSessionCapturesTurnStateFromMetadataEvent(t *testing.T) {
 	sess := &codexWebsocketSession{}
 	sess.setTurnStateScope(`{"turn_id":"turn-1"}`)
@@ -1949,810 +1802,6 @@ func TestCodexWebsocketTurnStateIgnoresNonMetadataEvent(t *testing.T) {
 	if got := codexWebsocketTurnStateFromEvent(payload); got != "" {
 		t.Fatalf("codexWebsocketTurnStateFromEvent() = %q, want empty", got)
 	}
-}
-
-func TestCodexEnsureVersionHeaderNormalizesMinimum(t *testing.T) {
-	tests := []struct {
-		name          string
-		sourceVersion string
-		targetVersion string
-		want          string
-	}{
-		{
-			name: "missing version uses default",
-			want: misc.CodexCLIVersion,
-		},
-		{
-			name:          "local dev sentinel is upgraded",
-			sourceVersion: "0.0.0",
-			want:          misc.CodexCLIVersion,
-		},
-		{
-			name:          "older official client is upgraded",
-			sourceVersion: "0.115.0-alpha.27",
-			want:          misc.CodexCLIVersion,
-		},
-		{
-			name:          "older prerelease is upgraded",
-			sourceVersion: "0.134.0-alpha.1",
-			want:          misc.CodexCLIVersion,
-		},
-		{
-			name:          "newer prerelease is preserved",
-			sourceVersion: "0.164.1-alpha.1",
-			want:          "0.164.1-alpha.1",
-		},
-		{
-			name:          "newer stable client is preserved",
-			sourceVersion: "0.164.0",
-			want:          "0.164.0",
-		},
-		{
-			name:          "invalid client version is upgraded",
-			sourceVersion: "dev-build",
-			want:          misc.CodexCLIVersion,
-		},
-		{
-			name:          "target version is used when source is empty",
-			targetVersion: misc.CodexCLIVersion,
-			want:          misc.CodexCLIVersion,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			target := http.Header{}
-			source := http.Header{}
-			if tt.targetVersion != "" {
-				target.Set("Version", tt.targetVersion)
-			}
-			if tt.sourceVersion != "" {
-				source.Set("Version", tt.sourceVersion)
-			}
-
-			codexEnsureVersionHeader(target, source)
-
-			if got := target.Get("Version"); got != tt.want {
-				t.Fatalf("Version = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestApplyCodexWebsocketHeadersOverridesClientResponsesBeta(t *testing.T) {
-	ctx := contextWithGinHeaders(map[string]string{
-		"OpenAI-Beta": "responses_websockets=2025-01-01",
-	})
-
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, nil, "", nil)
-
-	if got := headers.Get("OpenAI-Beta"); got != codexResponsesWebsocketBetaHeaderValue {
-		t.Fatalf("OpenAI-Beta = %s, want %s", got, codexResponsesWebsocketBetaHeaderValue)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersPreservesOfficialSessionHeaders(t *testing.T) {
-	ctx := contextWithGinHeaders(map[string]string{
-		codexHeaderOfficialSessionID: "official-session",
-		codexHeaderOfficialThreadID:  "official-thread",
-	})
-
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, nil, "", nil)
-
-	if got := headers.Get(codexHeaderOfficialSessionID); got != "official-session" {
-		t.Fatalf("%s = %q, want official-session", codexHeaderOfficialSessionID, got)
-	}
-	if got := headers.Get(codexHeaderOfficialThreadID); got != "official-thread" {
-		t.Fatalf("%s = %q, want official-thread", codexHeaderOfficialThreadID, got)
-	}
-	if got := headers.Get("X-Client-Request-Id"); got != "official-thread" {
-		t.Fatalf("X-Client-Request-Id = %q, want official-thread", got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersNormalizesVersionAndPassesThroughClientIdentityHeaders(t *testing.T) {
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-	ctx := contextWithGinHeaders(map[string]string{
-		"Originator":              "Codex Desktop",
-		"Version":                 "0.115.0-alpha.27",
-		"X-Codex-Turn-Metadata":   `{"turn_id":"turn-1"}`,
-		"X-Client-Request-Id":     "019d2233-e240-7162-992d-38df0a2a0e0d",
-		codexHeaderOAIAttestation: "v1.attestation",
-	})
-
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", nil)
-
-	if got := headers.Get("Originator"); got != "Codex Desktop" {
-		t.Fatalf("Originator = %s, want %s", got, "Codex Desktop")
-	}
-	if got := headers.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %s, want %s", got, misc.CodexCLIVersion)
-	}
-	assertCodexTurnMetadataString(t, headers.Get("X-Codex-Turn-Metadata"), "turn_id", "turn-1")
-	assertCodexTurnMetadataString(t, headers.Get("X-Codex-Turn-Metadata"), "request_kind", codexTurnRequestKind)
-	assertCodexTurnMetadataString(t, headers.Get("X-Codex-Turn-Metadata"), "window_id", headers.Get(codexHeaderWindowID))
-	if got := headers.Get("X-Client-Request-Id"); got != "019d2233-e240-7162-992d-38df0a2a0e0d" {
-		t.Fatalf("X-Client-Request-Id = %s, want %s", got, "019d2233-e240-7162-992d-38df0a2a0e0d")
-	}
-	if got := headers.Get(codexHeaderOAIAttestation); got != "v1.attestation" {
-		t.Fatalf("%s = %s, want v1.attestation", codexHeaderOAIAttestation, got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUpdatesPinnedClientVersionAndKeepsOtherProfileHeaders(t *testing.T) {
-	codexResetClientProfilesForTest()
-	auth := &cliproxyauth.Auth{
-		Provider:   "codex",
-		Metadata:   map[string]any{"access_token": "oauth-token"},
-		Attributes: map[string]string{"auth_kind": "oauth"},
-	}
-
-	first := applyCodexWebsocketHeaders(contextWithGinHeaders(map[string]string{
-		"User-Agent":                  "codex_vscode/1.0.0",
-		"Originator":                  "codex_vscode",
-		"Version":                     "1.0.0",
-		"X-Codex-Beta-Features":       "first-feature",
-		codexWireHeaderOpenAISubagent: "first-subagent",
-		codexWireHeaderOAIAttestation: "first-attestation",
-		codexWireHeaderResponsesAPIIncludeTimingMetrics: "false",
-	}), http.Header{}, auth, "oauth-token", nil)
-	if got := first.Get(codexHeaderOAIAttestation); got != "first-attestation" {
-		t.Fatalf("first %s = %q, want first-attestation", codexHeaderOAIAttestation, got)
-	}
-
-	var published *cliproxyauth.Auth
-	secondCtx := contextWithGinHeaders(map[string]string{
-		"User-Agent":              "codex_vscode/2.0.0",
-		"Originator":              "codex_desktop",
-		"Version":                 "2.0.0",
-		"X-Codex-Beta-Features":   "second-feature",
-		"X-OpenAI-Subagent":       "second-subagent",
-		codexHeaderOAIAttestation: "second-attestation",
-		codexHeaderResponsesAPIIncludeTimingMetrics: "true",
-	})
-	secondCtx = cliproxyauth.WithAuthUpdateCallback(secondCtx, func(_ context.Context, updated *cliproxyauth.Auth) {
-		published = updated.Clone()
-	})
-	second := applyCodexWebsocketHeaders(secondCtx, http.Header{}, auth, "oauth-token", nil)
-
-	if published == nil {
-		t.Fatal("runtime websocket client version upgrade should publish an auth profile update")
-	}
-	if got := published.Metadata[codexClientProfilePinnedMetadataKey]; got != true {
-		t.Fatalf("published profile pinned = %v, want true", got)
-	}
-	publishedHeaders, ok := published.Metadata["headers"].(map[string]any)
-	if !ok {
-		t.Fatalf("published headers = %T, want map[string]any", published.Metadata["headers"])
-	}
-	for header, want := range map[string]string{
-		"User-Agent":                  "codex_vscode/2.0.0",
-		"Originator":                  "codex_vscode",
-		"Version":                     "2.0.0",
-		"X-Codex-Beta-Features":       "first-feature",
-		codexWireHeaderOpenAISubagent: "first-subagent",
-		codexWireHeaderOAIAttestation: "first-attestation",
-		codexWireHeaderResponsesAPIIncludeTimingMetrics: "false",
-	} {
-		if got := publishedHeaders[header]; got != want {
-			t.Fatalf("published %s = %v, want %q", header, got, want)
-		}
-	}
-	for header, want := range map[string]string{
-		"User-Agent":              "codex_vscode/2.0.0",
-		"Originator":              "codex_vscode",
-		"Version":                 "2.0.0",
-		"X-Codex-Beta-Features":   "first-feature",
-		"X-OpenAI-Subagent":       "first-subagent",
-		codexHeaderOAIAttestation: "first-attestation",
-		codexHeaderResponsesAPIIncludeTimingMetrics: "false",
-	} {
-		if got := second.Get(header); got != want {
-			t.Fatalf("second %s = %q, want %q", header, got, want)
-		}
-	}
-	if _, ok := auth.Metadata["headers"]; ok {
-		t.Fatalf("runtime websocket client profile pin should not mutate auth metadata headers: %#v", auth.Metadata)
-	}
-	if _, ok := auth.Attributes["header:User-Agent"]; ok {
-		t.Fatalf("runtime websocket client profile pin should not mutate auth attributes: %#v", auth.Attributes)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersSetsFedrampForOAuthAuth(t *testing.T) {
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{
-			"access_token": "oauth-token",
-			"account_id":   "account-1",
-			"fedramp":      true,
-		},
-		Attributes: map[string]string{
-			"auth_kind": "oauth",
-		},
-	}
-
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "oauth-token", nil)
-
-	if got := headers.Get(codexHeaderOpenAIFedramp); got != "true" {
-		t.Fatalf("%s = %q, want true", codexHeaderOpenAIFedramp, got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUsesDerivedSessionHeadersWithoutForwardingConversationID(t *testing.T) {
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Attributes: map[string]string{
-			"header:Originator": "codex_vscode",
-		},
-	}
-	headers := http.Header{
-		"Conversation_id": []string{"conv-1"},
-	}
-
-	got := applyCodexWebsocketHeaders(context.Background(), headers, auth, "", nil)
-
-	if gotConversation := got.Get("Conversation_id"); gotConversation != "" {
-		t.Fatalf("Conversation_id = %q, want empty", gotConversation)
-	}
-	if gotSession := got.Get(codexHeaderOfficialSessionID); gotSession != "conv-1" {
-		t.Fatalf("Session-Id = %q, want %q", gotSession, "conv-1")
-	}
-	if gotRequestID := got.Get("X-Client-Request-Id"); gotRequestID != "conv-1" {
-		t.Fatalf("X-Client-Request-Id = %q, want %q", gotRequestID, "conv-1")
-	}
-	if gotOriginator := got.Get("Originator"); gotOriginator != "codex_vscode" {
-		t.Fatalf("Originator = %q, want %q", gotOriginator, "codex_vscode")
-	}
-	if gotUA := got.Get("User-Agent"); !strings.HasPrefix(gotUA, "codex_vscode/") {
-		t.Fatalf("User-Agent = %q, want codex_vscode/ prefix", gotUA)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUsesConfigDefaultsForOAuth(t *testing.T) {
-	includeTimingMetrics := true
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:            "my-codex-client/1.0",
-			BetaFeatures:         "feature-a,feature-b",
-			IncludeTimingMetrics: &includeTimingMetrics,
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "", cfg)
-
-	if got := headers.Get("User-Agent"); got != "my-codex-client/1.0" {
-		t.Fatalf("User-Agent = %s, want %s", got, "my-codex-client/1.0")
-	}
-	if got := headers.Get("x-codex-beta-features"); got != "feature-a,feature-b" {
-		t.Fatalf("x-codex-beta-features = %s, want %s", got, "feature-a,feature-b")
-	}
-	if got := headers.Get("OpenAI-Beta"); got != codexResponsesWebsocketBetaHeaderValue {
-		t.Fatalf("OpenAI-Beta = %s, want %s", got, codexResponsesWebsocketBetaHeaderValue)
-	}
-	if got := headers.Get("x-responsesapi-include-timing-metrics"); got != "true" {
-		t.Fatalf("x-responsesapi-include-timing-metrics = %q, want true", got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUsesConfiguredOriginator(t *testing.T) {
-	cfg := &config.Config{CodexHeaderDefaults: config.CodexHeaderDefaults{Originator: "codex_custom"}}
-
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, nil, "", cfg)
-
-	if got := headers.Get("Originator"); got != "codex_custom" {
-		t.Fatalf("Originator = %q, want codex_custom", got)
-	}
-	if got := headers.Get("User-Agent"); !strings.HasPrefix(got, "codex_custom/") {
-		t.Fatalf("User-Agent = %q, want codex_custom/ prefix", got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersForwardsOpenAIOrganizationAndProject(t *testing.T) {
-	ctx := contextWithGinHeaders(map[string]string{
-		"OpenAI-Organization": "org-test",
-		"OpenAI-Project":      "project-test",
-	})
-
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, nil, "", nil)
-
-	if got := headers.Get("OpenAI-Organization"); got != "org-test" {
-		t.Fatalf("OpenAI-Organization = %q, want org-test", got)
-	}
-	if got := headers.Get("OpenAI-Project"); got != "project-test" {
-		t.Fatalf("OpenAI-Project = %q, want project-test", got)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersConfigUserAgentOverridesExistingHeader(t *testing.T) {
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-	ctx := contextWithGinHeaders(map[string]string{
-		"User-Agent":            "client-ua",
-		"X-Codex-Beta-Features": "client-beta",
-	})
-	headers := http.Header{}
-	headers.Set("User-Agent", "existing-ua")
-	headers.Set("X-Codex-Beta-Features", "existing-beta")
-
-	got := applyCodexWebsocketHeaders(ctx, headers, auth, "", cfg)
-
-	if gotVal := got.Get("User-Agent"); gotVal != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", gotVal, "config-ua")
-	}
-	if gotVal := got.Get("x-codex-beta-features"); gotVal != "existing-beta" {
-		t.Fatalf("x-codex-beta-features = %s, want %s", gotVal, "existing-beta")
-	}
-}
-
-func TestApplyCodexWebsocketHeadersConfigUserAgentOverridesClientHeader(t *testing.T) {
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-	ctx := contextWithGinHeaders(map[string]string{
-		"User-Agent":            "client-ua",
-		"X-Codex-Beta-Features": "client-beta",
-	})
-
-	headers := applyCodexWebsocketHeaders(ctx, http.Header{}, auth, "", cfg)
-
-	if got := headers.Get("User-Agent"); got != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
-	}
-	if got := headers.Get("x-codex-beta-features"); got != "client-beta" {
-		t.Fatalf("x-codex-beta-features = %s, want %s", got, "client-beta")
-	}
-}
-
-func TestApplyCodexWebsocketHeadersConfigUserAgentOverridesAuthFileAndClient(t *testing.T) {
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{
-			"email":      "user@example.com",
-			"user_agent": "auth-file-ua",
-		},
-	}
-	ctx := contextWithGinHeaders(map[string]string{
-		"User-Agent": "client-ua",
-	})
-	headers := http.Header{}
-	headers.Set("User-Agent", "existing-ua")
-
-	got := applyCodexWebsocketHeaders(ctx, headers, auth, "", cfg)
-
-	if gotVal := got.Get("User-Agent"); gotVal != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", gotVal, "config-ua")
-	}
-}
-
-func TestApplyCodexWebsocketHeadersUsesConfigUserAgentForAPIKeyAuth(t *testing.T) {
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider:   "codex",
-		Attributes: map[string]string{"api_key": "sk-test"},
-	}
-
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "sk-test", cfg)
-
-	if got := headers.Get("User-Agent"); got != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
-	}
-	if got := headers.Get("x-codex-beta-features"); got != "config-beta" {
-		t.Fatalf("x-codex-beta-features = %q, want config-beta", got)
-	}
-	if got := headers.Get("Originator"); got != misc.CodexDefaultOriginator {
-		t.Fatalf("Originator = %q, want %q", got, misc.CodexDefaultOriginator)
-	}
-}
-
-func TestApplyCodexHeadersUsesConfigUserAgentForOAuth(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		"User-Agent": "client-ua",
-	}))
-
-	applyCodexHeaders(req, auth, "oauth-token", true, cfg)
-
-	if got := req.Header.Get("User-Agent"); got != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
-	}
-	if got := req.Header.Get("x-codex-beta-features"); got != "config-beta" {
-		t.Fatalf("x-codex-beta-features = %q, want config-beta", got)
-	}
-}
-
-func TestApplyCodexHeadersAddsAccountIDForMirroredOAuthAccessToken(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key": "access-token",
-		},
-		Metadata: map[string]any{
-			"access_token": "access-token",
-			"account_id":   "acct_123",
-		},
-	}
-
-	applyCodexHeaders(req, auth, "access-token", true, nil)
-
-	if got := req.Header[codexHeaderChatGPTAccountID]; len(got) != 1 || got[0] != "acct_123" {
-		t.Fatalf("%s values = %#v, want [acct_123]", codexHeaderChatGPTAccountID, got)
-	}
-	if _, ok := req.Header[codexHeaderChatGPTAccountID]; !ok {
-		t.Fatalf("expected exact %s header key, got %#v", codexHeaderChatGPTAccountID, req.Header)
-	}
-}
-
-func TestApplyCodexWebsocketHeadersAddsAccountIDForMirroredOAuthAccessToken(t *testing.T) {
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key": "access-token",
-		},
-		Metadata: map[string]any{
-			"access_token": "access-token",
-			"account_id":   "acct_123",
-		},
-	}
-
-	headers := applyCodexWebsocketHeaders(context.Background(), http.Header{}, auth, "access-token", nil)
-
-	if got := headers[codexHeaderChatGPTAccountID]; len(got) != 1 || got[0] != "acct_123" {
-		t.Fatalf("%s values = %#v, want [acct_123]", codexHeaderChatGPTAccountID, got)
-	}
-	if _, ok := headers[codexHeaderChatGPTAccountID]; !ok {
-		t.Fatalf("expected exact %s header key, got %#v", codexHeaderChatGPTAccountID, headers)
-	}
-}
-
-func TestApplyCodexHeadersNormalizesVersionAndPassesThroughClientIdentityHeaders(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		"Originator":              "Codex Desktop",
-		"Version":                 "0.115.0-alpha.27",
-		"X-Codex-Turn-Metadata":   `{"turn_id":"turn-1"}`,
-		"X-Client-Request-Id":     "019d2233-e240-7162-992d-38df0a2a0e0d",
-		codexHeaderOAIAttestation: "v1.attestation",
-	}))
-
-	applyCodexHeaders(req, auth, "oauth-token", true, nil)
-
-	if got := req.Header.Get("Originator"); got != "Codex Desktop" {
-		t.Fatalf("Originator = %s, want %s", got, "Codex Desktop")
-	}
-	if got := req.Header.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %s, want %s", got, misc.CodexCLIVersion)
-	}
-	assertCodexTurnMetadataString(t, req.Header.Get("X-Codex-Turn-Metadata"), "turn_id", "turn-1")
-	assertCodexTurnMetadataString(t, req.Header.Get("X-Codex-Turn-Metadata"), "request_kind", codexTurnRequestKind)
-	assertCodexTurnMetadataString(t, req.Header.Get("X-Codex-Turn-Metadata"), "window_id", req.Header.Get(codexHeaderWindowID))
-	if got := req.Header.Get("X-Client-Request-Id"); got != "019d2233-e240-7162-992d-38df0a2a0e0d" {
-		t.Fatalf("X-Client-Request-Id = %s, want %s", got, "019d2233-e240-7162-992d-38df0a2a0e0d")
-	}
-	if got := req.Header.Get(codexHeaderOAIAttestation); got != "v1.attestation" {
-		t.Fatalf("%s = %s, want v1.attestation", codexHeaderOAIAttestation, got)
-	}
-}
-
-func TestApplyCodexHeadersUsesMetadataOriginatorFallback(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{
-			"originator": "codex_vscode",
-		},
-	}
-
-	applyCodexHeaders(req, auth, "oauth-token", true, nil)
-
-	if got := req.Header.Get("Originator"); got != "codex_vscode" {
-		t.Fatalf("Originator = %q, want %q", got, "codex_vscode")
-	}
-	if gotUA := req.Header.Get("User-Agent"); !strings.HasPrefix(gotUA, "codex_vscode/") {
-		t.Fatalf("User-Agent = %q, want codex_vscode/ prefix", gotUA)
-	}
-}
-
-func TestApplyCodexHeadersUsesDerivedSessionHeadersWithoutForwardingConversationID(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Attributes: map[string]string{
-			"header:Originator": "codex_vscode",
-		},
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		"Conversation_id": "conv-1",
-	}))
-
-	applyCodexHeaders(req, auth, "oauth-token", true, nil)
-
-	if gotConversation := req.Header.Get("Conversation_id"); gotConversation != "" {
-		t.Fatalf("Conversation_id = %q, want empty", gotConversation)
-	}
-	if gotSession := req.Header.Get(codexHeaderOfficialSessionID); gotSession != "conv-1" {
-		t.Fatalf("Session-Id = %q, want %q", gotSession, "conv-1")
-	}
-	if gotRequestID := req.Header.Get("X-Client-Request-Id"); gotRequestID != "conv-1" {
-		t.Fatalf("X-Client-Request-Id = %q, want conv-1", gotRequestID)
-	}
-	if gotOriginator := req.Header.Get("Originator"); gotOriginator != "codex_vscode" {
-		t.Fatalf("Originator = %q, want %q", gotOriginator, "codex_vscode")
-	}
-	if gotUA := req.Header.Get("User-Agent"); !strings.HasPrefix(gotUA, "codex_vscode/") {
-		t.Fatalf("User-Agent = %q, want codex_vscode/ prefix", gotUA)
-	}
-}
-
-func TestApplyCodexHeadersConfigUserAgentOverridesAuthFileAndClient(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	req.Header.Set("User-Agent", "existing-ua")
-
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Metadata: map[string]any{"email": "user@example.com"},
-		Attributes: map[string]string{
-			"header:User-Agent": "auth-file-ua",
-		},
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		"User-Agent": "client-ua",
-	}))
-
-	applyCodexHeaders(req, auth, "oauth-token", true, cfg)
-
-	if got := req.Header.Get("User-Agent"); got != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
-	}
-	if got := req.Header.Get("x-codex-beta-features"); got != "config-beta" {
-		t.Fatalf("x-codex-beta-features = %q, want config-beta", got)
-	}
-}
-
-func TestApplyCodexHeadersUsesConfigUserAgentForAPIKeyAuth(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-
-	cfg := &config.Config{
-		CodexHeaderDefaults: config.CodexHeaderDefaults{
-			UserAgent:    "config-ua",
-			BetaFeatures: "config-beta",
-		},
-	}
-	auth := &cliproxyauth.Auth{
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key": "sk-test",
-		},
-	}
-
-	applyCodexHeaders(req, auth, "sk-test", true, cfg)
-
-	if got := req.Header.Get("User-Agent"); got != "config-ua" {
-		t.Fatalf("User-Agent = %s, want %s", got, "config-ua")
-	}
-	if got := req.Header.Get("x-codex-beta-features"); got != "config-beta" {
-		t.Fatalf("x-codex-beta-features = %q, want config-beta", got)
-	}
-	if got := req.Header.Get("Originator"); got != misc.CodexDefaultOriginator {
-		t.Fatalf("Originator = %q, want %q", got, misc.CodexDefaultOriginator)
-	}
-	if got := req.Header.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %q, want %q", got, misc.CodexCLIVersion)
-	}
-	if got := req.Header.Get("Connection"); got != "" {
-		t.Fatalf("Connection = %q, want empty", got)
-	}
-}
-
-func TestApplyCodexHeadersDoesNotInjectClientOnlyHeadersByDefault(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-
-	applyCodexHeaders(req, nil, "oauth-token", true, nil)
-
-	if got := req.Header.Get("User-Agent"); got != misc.CodexCLIUserAgent {
-		t.Fatalf("User-Agent = %q, want %q", got, misc.CodexCLIUserAgent)
-	}
-	if got := req.Header.Get("Originator"); got != misc.CodexDefaultOriginator {
-		t.Fatalf("Originator = %q, want %q", got, misc.CodexDefaultOriginator)
-	}
-	if got := req.Header.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %q, want %q", got, misc.CodexCLIVersion)
-	}
-	assertGeneratedCodexTurnMetadata(t, req.Header.Get("X-Codex-Turn-Metadata"))
-	assertCodexTurnMetadataString(t, req.Header.Get("X-Codex-Turn-Metadata"), "window_id", req.Header.Get(codexHeaderWindowID))
-	if got := req.Header.Get(codexHeaderOfficialSessionID); got == "" {
-		t.Fatalf("%s should be generated by default", codexHeaderOfficialSessionID)
-	}
-	if got := req.Header.Get(codexHeaderOfficialThreadID); got != req.Header.Get(codexHeaderOfficialSessionID) {
-		t.Fatalf("%s = %q, want %s %q", codexHeaderOfficialThreadID, got, codexHeaderOfficialSessionID, req.Header.Get(codexHeaderOfficialSessionID))
-	}
-	if got := req.Header.Get("X-Client-Request-Id"); got != req.Header.Get(codexHeaderOfficialThreadID) {
-		t.Fatalf("X-Client-Request-Id = %q, want %s %q", got, codexHeaderOfficialThreadID, req.Header.Get(codexHeaderOfficialThreadID))
-	}
-}
-
-func TestApplyCodexHeadersPreservesOfficialSessionHeaders(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		codexHeaderOfficialSessionID: "official-session",
-		codexHeaderOfficialThreadID:  "official-thread",
-	}))
-
-	applyCodexHeaders(req, nil, "oauth-token", true, nil)
-
-	if got := req.Header.Get(codexHeaderOfficialSessionID); got != "official-session" {
-		t.Fatalf("%s = %q, want official-session", codexHeaderOfficialSessionID, got)
-	}
-	if got := req.Header.Get(codexHeaderOfficialThreadID); got != "official-thread" {
-		t.Fatalf("%s = %q, want official-thread", codexHeaderOfficialThreadID, got)
-	}
-	if got := req.Header.Get("X-Client-Request-Id"); got != "official-thread" {
-		t.Fatalf("X-Client-Request-Id = %q, want official-thread", got)
-	}
-}
-
-func TestApplyCodexHeadersCompactKeepsHeadersLeanByDefault(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses/compact", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-
-	applyCodexHeaders(req, nil, "oauth-token", false, nil)
-
-	if got := req.Header.Get("User-Agent"); got != misc.CodexCLIUserAgent {
-		t.Fatalf("User-Agent = %q, want %q", got, misc.CodexCLIUserAgent)
-	}
-	if got := req.Header.Get("Originator"); got != misc.CodexDefaultOriginator {
-		t.Fatalf("Originator = %q, want %q", got, misc.CodexDefaultOriginator)
-	}
-	if got := req.Header.Get("Version"); got != misc.CodexCLIVersion {
-		t.Fatalf("Version = %q, want %q", got, misc.CodexCLIVersion)
-	}
-	if got := req.Header.Get(codexHeaderOfficialSessionID); got == "" {
-		t.Fatalf("%s should be generated for compact requests", codexHeaderOfficialSessionID)
-	}
-	if got := req.Header.Get("X-Client-Request-Id"); got != "" {
-		t.Fatalf("X-Client-Request-Id = %q, want empty", got)
-	}
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "request_kind", codexCompactionRequestKind)
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "window_id", req.Header.Get(codexHeaderWindowID))
-	if got := req.Header.Get(codexHeaderTurnState); got != "" {
-		t.Fatalf("%s = %q, want empty", codexHeaderTurnState, got)
-	}
-}
-
-func TestApplyCodexHeadersCompactPreservesExplicitTurnHeaders(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses/compact", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		"X-Codex-Turn-Metadata": `{"turn_id":"turn-1"}`,
-		"X-Codex-Turn-State":    "turn-state-1",
-		"X-Client-Request-Id":   "request-1",
-	}))
-
-	applyCodexHeaders(req, nil, "oauth-token", false, nil)
-
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "turn_id", "turn-1")
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "request_kind", codexCompactionRequestKind)
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "window_id", req.Header.Get(codexHeaderWindowID))
-	if got := req.Header.Get(codexHeaderTurnState); got != "turn-state-1" {
-		t.Fatalf("%s = %q, want explicit value", codexHeaderTurnState, got)
-	}
-	if got := req.Header.Get("X-Client-Request-Id"); got != "request-1" {
-		t.Fatalf("X-Client-Request-Id = %q, want explicit value", got)
-	}
-}
-
-func TestApplyCodexHeadersUsesTurnMetadataSessionIDWhenMissing(t *testing.T) {
-	resetCodexWindowStateStore()
-
-	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
-	if err != nil {
-		t.Fatalf("NewRequest() error = %v", err)
-	}
-	req = req.WithContext(contextWithGinHeaders(map[string]string{
-		codexHeaderTurnMetadata: `{"session_id":"turn-session-1","turn_id":"turn-1","sandbox":"none"}`,
-	}))
-
-	applyCodexHeaders(req, nil, "oauth-token", true, nil)
-
-	if got := req.Header.Get(codexHeaderOfficialSessionID); got != "turn-session-1" {
-		t.Fatalf("%s = %q, want %q", codexHeaderOfficialSessionID, got, "turn-session-1")
-	}
-	if got := req.Header.Get("X-Client-Request-Id"); got != "turn-session-1" {
-		t.Fatalf("X-Client-Request-Id = %q, want turn-session-1", got)
-	}
-	if got := req.Header.Get(codexHeaderWindowID); got != "turn-session-1:0" {
-		t.Fatalf("%s = %q, want %q", codexHeaderWindowID, got, "turn-session-1:0")
-	}
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "session_id", "turn-session-1")
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "turn_id", "turn-1")
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "sandbox", "none")
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "request_kind", codexTurnRequestKind)
-	assertCodexTurnMetadataString(t, req.Header.Get(codexHeaderTurnMetadata), "window_id", req.Header.Get(codexHeaderWindowID))
 }
 
 func TestEnsureUpstreamConnRedialsRecentlyActiveBrokenConnection(t *testing.T) {
@@ -3969,199 +3018,58 @@ func TestCodexWebsocketsExecuteStreamReusesPreviousResponseAfterReconnect(t *tes
 	}
 }
 
-func TestCodexWebsocketsExecuteStreamRetriesReadDisconnectBeforePayload(t *testing.T) {
-	const userItem = `{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}`
-
-	var (
-		upgrader  = websocket.Upgrader{}
-		received  = make(chan []byte, 2)
-		serverErr = make(chan error, 2)
-		upgrades  atomic.Int32
-	)
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/responses" {
-			http.NotFound(w, r)
-			return
-		}
-		connIndex := int(upgrades.Add(1))
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			serverErr <- fmt.Errorf("Upgrade() error: %w", err)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, payload, errRead := conn.ReadMessage()
-		if errRead != nil {
-			serverErr <- fmt.Errorf("ReadMessage(%d) error: %w", connIndex, errRead)
-			return
-		}
-		received <- append([]byte(nil), payload...)
-
-		if connIndex == 1 {
-			return
-		}
-		if errWrite := conn.WriteJSON(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id":     "resp_retry",
-				"object": "response",
-				"status": "completed",
-				"output": []any{map[string]any{
-					"type": "message",
-					"role": "assistant",
-					"content": []any{map[string]any{
-						"type": "output_text",
-						"text": "ok",
-					}},
-				}},
-			},
-		}); errWrite != nil {
-			serverErr <- fmt.Errorf("WriteJSON(response.completed retry) error: %w", errWrite)
-		}
-	}))
-	defer server.Close()
-
-	executor := NewCodexWebsocketsExecutor(nil)
-	auth := &cliproxyauth.Auth{
-		ID:       "auth-1",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key":  "sk-test",
-			"base_url": server.URL,
-		},
-	}
-	payload := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[%s]}`, userItem))
-	result, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}, cliproxyexecutor.Options{
-		Stream:          true,
-		SourceFormat:    sdktranslator.FromString("openai-response"),
-		OriginalRequest: payload,
-		Metadata: map[string]any{
-			cliproxyexecutor.ExecutionSessionMetadataKey: "exec-read-disconnect-stream",
-		},
-	})
-	if err != nil {
-		t.Fatalf("ExecuteStream() error = %v", err)
-	}
-
-	waitPayload := func() []byte {
-		t.Helper()
-		select {
-		case payload := <-received:
-			return payload
-		case err := <-serverErr:
-			t.Fatalf("websocket server error: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timeout waiting for websocket request")
-		}
-		return nil
-	}
-	firstRequest := waitPayload()
-	retryRequest := waitPayload()
-
-	for chunk := range result.Chunks {
-		if chunk.Err != nil {
-			t.Fatalf("ExecuteStream() chunk error = %v", chunk.Err)
-		}
-	}
-	if got := upgrades.Load(); got != 2 {
-		t.Fatalf("websocket upgrades = %d, want 2", got)
-	}
-	if !bytes.Equal(bytes.TrimSpace(firstRequest), bytes.TrimSpace(retryRequest)) {
-		t.Fatalf("retry request should replay the same body\nfirst=%s\nretry=%s", firstRequest, retryRequest)
-	}
-}
-
-func TestCodexWebsocketsExecuteRetriesReadDisconnectBeforeCompletion(t *testing.T) {
-	const userItem = `{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}`
-
-	var (
-		upgrader  = websocket.Upgrader{}
-		received  = make(chan []byte, 2)
-		serverErr = make(chan error, 2)
-		upgrades  atomic.Int32
-	)
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/responses" {
-			http.NotFound(w, r)
-			return
-		}
-		connIndex := int(upgrades.Add(1))
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			serverErr <- fmt.Errorf("Upgrade() error: %w", err)
-			return
-		}
-		defer func() { _ = conn.Close() }()
-
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, payload, errRead := conn.ReadMessage()
-		if errRead != nil {
-			serverErr <- fmt.Errorf("ReadMessage(%d) error: %w", connIndex, errRead)
-			return
-		}
-		received <- append([]byte(nil), payload...)
-
-		if connIndex == 1 {
-			return
-		}
-		if errWrite := conn.WriteJSON(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id":     "resp_retry",
-				"object": "response",
-				"status": "completed",
-				"output": []any{},
-			},
-		}); errWrite != nil {
-			serverErr <- fmt.Errorf("WriteJSON(response.completed retry) error: %w", errWrite)
-		}
-	}))
-	defer server.Close()
-
-	executor := NewCodexWebsocketsExecutor(nil)
-	auth := &cliproxyauth.Auth{
-		ID:       "auth-1",
-		Provider: "codex",
-		Attributes: map[string]string{
-			"api_key":  "sk-test",
-			"base_url": server.URL,
-		},
-	}
-	payload := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[%s]}`, userItem))
-	if _, err := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FromString("openai-response"),
-		OriginalRequest: payload,
-		Metadata: map[string]any{
-			cliproxyexecutor.ExecutionSessionMetadataKey: "exec-read-disconnect-nonstream",
-		},
-	}); err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-
-	waitPayload := func() []byte {
-		t.Helper()
-		select {
-		case payload := <-received:
-			return payload
-		case err := <-serverErr:
-			t.Fatalf("websocket server error: %v", err)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timeout waiting for websocket request")
-		}
-		return nil
-	}
-	firstRequest := waitPayload()
-	retryRequest := waitPayload()
-
-	if got := upgrades.Load(); got != 2 {
-		t.Fatalf("websocket upgrades = %d, want 2", got)
-	}
-	if !bytes.Equal(bytes.TrimSpace(firstRequest), bytes.TrimSpace(retryRequest)) {
-		t.Fatalf("retry request should replay the same body\nfirst=%s\nretry=%s", firstRequest, retryRequest)
+// A request has already reached the upstream when a read disconnect happens.
+// Match the community executor and leave replay decisions to the caller.
+func TestCodexWebsocketsReadDisconnectDoesNotReplay(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var upgrades atomic.Int32
+			upgrader := websocket.Upgrader{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrades.Add(1)
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Errorf("Upgrade: %v", err)
+					return
+				}
+				defer conn.Close()
+				conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				if _, _, err := conn.ReadMessage(); err != nil {
+					t.Errorf("ReadMessage: %v", err)
+				}
+				// Close after accepting the request, without sending a response.
+			}))
+			defer server.Close()
+			executor := NewCodexWebsocketsExecutor(nil)
+			sessionID := fmt.Sprintf("no-read-replay-%t", stream)
+			defer executor.CloseExecutionSession(sessionID)
+			auth := &cliproxyauth.Auth{ID: "no-read-replay-auth", Provider: "codex", Attributes: map[string]string{"api_key": "test", "base_url": server.URL}}
+			payload := []byte(`{"model":"gpt-5.4","input":"hi"}`)
+			req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+			opts := cliproxyexecutor.Options{Stream: stream, SourceFormat: sdktranslator.FromString("openai-response"), OriginalRequest: payload, Metadata: map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: sessionID}}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			var requestErr error
+			if stream {
+				result, err := executor.ExecuteStream(ctx, auth, req, opts)
+				requestErr = err
+				if err == nil {
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							requestErr = chunk.Err
+						}
+					}
+				}
+			} else {
+				_, requestErr = executor.Execute(ctx, auth, req, opts)
+			}
+			if requestErr == nil {
+				t.Fatal("missing read disconnect error")
+			}
+			if got := upgrades.Load(); got != 1 {
+				t.Fatalf("upstream requests = %d, want 1", got)
+			}
+		})
 	}
 }
 

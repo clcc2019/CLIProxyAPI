@@ -5,15 +5,10 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
-	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -39,8 +34,6 @@ const (
 )
 
 var (
-	codexInstallationIDOnce      sync.Once
-	codexInstallationID          string
 	codexClientMetadataJSONField = []byte(`"client_metadata"`)
 )
 
@@ -87,185 +80,6 @@ func codexGinHeadersFromContextUncached(ctx context.Context) http.Header {
 		return nil
 	}
 	return ginCtx.Request.Header
-}
-
-func codexApplyHTTPClientMetadata(body []byte, req *http.Request, auth *cliproxyauth.Auth, cfg *config.Config) []byte {
-	if req == nil {
-		return body
-	}
-	return codexApplyHTTPClientMetadataWithSource(body, req.Header, codexGinHeadersFromContext(req.Context()), auth, cfg)
-}
-
-func codexApplyHTTPClientMetadataWithSource(body []byte, target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config) []byte {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return body
-	}
-	var entries [11]codexClientMetadataEntry
-	metadataEntries := codexCompactClientMetadataEntries(codexResponsesClientMetadataEntries(entries[:0], target, source, auth, cfg, false, ""))
-	return codexSetClientMetadataNormalized(
-		body,
-		metadataEntries,
-		true,
-	)
-}
-
-func codexApplyHTTPClientMetadataWithSourceAndPromptCacheKey(body []byte, target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config, promptCacheKey string) []byte {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return body
-	}
-	var entries [11]codexClientMetadataEntry
-	metadataEntries := codexCompactClientMetadataEntries(codexResponsesClientMetadataEntries(entries[:0], target, source, auth, cfg, false, ""))
-	return codexSetClientMetadataAndPromptCacheKeyNormalized(body, metadataEntries, promptCacheKey)
-}
-
-func codexApplyWebsocketClientMetadata(ctx context.Context, body []byte, headers http.Header, auth *cliproxyauth.Auth, cfg *config.Config) []byte {
-	return codexApplyWebsocketClientMetadataWithStreamStartMS(ctx, body, headers, auth, cfg, "")
-}
-
-func codexApplyWebsocketClientMetadataWithStreamStartMS(ctx context.Context, body []byte, headers http.Header, auth *cliproxyauth.Auth, cfg *config.Config, streamStartMS string) []byte {
-	return codexApplyWebsocketClientMetadataWithOptions(ctx, body, headers, auth, cfg, streamStartMS, false, "")
-}
-
-func codexApplyWebsocketClientMetadataWithResponseCreateType(ctx context.Context, body []byte, headers http.Header, auth *cliproxyauth.Auth, cfg *config.Config, streamStartMS string) []byte {
-	return codexApplyWebsocketClientMetadataWithOptions(ctx, body, headers, auth, cfg, streamStartMS, true, "")
-}
-
-func codexApplyWebsocketClientMetadataWithResponseCreateTypeAndPromptCacheKey(ctx context.Context, body []byte, headers http.Header, auth *cliproxyauth.Auth, cfg *config.Config, streamStartMS string, promptCacheKey string) []byte {
-	return codexApplyWebsocketClientMetadataWithOptions(ctx, body, headers, auth, cfg, streamStartMS, true, promptCacheKey)
-}
-
-func codexApplyWebsocketClientMetadataWithOptions(ctx context.Context, body []byte, headers http.Header, auth *cliproxyauth.Auth, cfg *config.Config, streamStartMS string, appendResponseCreateType bool, promptCacheKey string) []byte {
-	if len(bytes.TrimSpace(body)) == 0 {
-		return body
-	}
-
-	// codex-rs carries websocket trace context through client_metadata, not a
-	// top-level trace field. Remove it before appending metadata so the fast path
-	// scans and copies the smaller original body.
-	if bytes.Contains(body, []byte(`"trace"`)) && codexGJSONGetImmutableBytes(body, "trace").Exists() {
-		if updated, err := sjson.DeleteBytes(body, "trace"); err == nil {
-			body = updated
-		}
-	}
-
-	source := codexGinHeadersFromContext(ctx)
-	// WebSocket metadata has eight shared fields plus four transport-specific
-	// fields. Keep all twelve on the stack so the final append does not grow the
-	// caller-provided slice.
-	var entries [12]codexClientMetadataEntry
-	metadataEntries := codexCompactClientMetadataEntries(codexResponsesClientMetadataEntries(entries[:0], headers, source, auth, cfg, true, streamStartMS))
-	if appendResponseCreateType {
-		body = codexSetClientMetadataPromptCacheKeyAndResponseCreateTypeNormalized(body, metadataEntries, promptCacheKey)
-	} else {
-		body = codexSetClientMetadataNormalized(body, metadataEntries, true)
-	}
-	return body
-}
-
-func codexSetClientMetadataPromptCacheKeyAndResponseCreateTypeNormalized(body []byte, entries []codexClientMetadataEntry, promptCacheKey string) []byte {
-	promptCacheKey = strings.TrimSpace(promptCacheKey)
-	metadata := codexGJSONGetImmutableBytes(body, "client_metadata")
-	requestType := codexGJSONGetImmutableBytes(body, "type")
-	existingPromptCacheKey := codexGJSONGetImmutableBytes(body, "prompt_cache_key")
-	if promptCacheKey != "" && !metadata.Exists() && !requestType.Exists() && !existingPromptCacheKey.Exists() {
-		if updated, ok := codexAppendTopLevelPromptCacheKeyClientMetadataObjectAndResponseCreateType(body, promptCacheKey, entries); ok {
-			return updated
-		}
-	}
-	body = codexSetClientMetadataAndResponseCreateTypeNormalized(body, entries)
-	return codexSetPromptCacheKey(body, promptCacheKey)
-}
-
-func codexResponsesClientMetadataEntries(dst []codexClientMetadataEntry, target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config, websocket bool, streamStartMS string) []codexClientMetadataEntry {
-	turnMetadata := firstNonEmptyHeaderValue(target, source, codexHeaderTurnMetadata)
-	dst = append(dst,
-		codexClientMetadataEntry{key: codexClientMetadataInstallationID, value: codexResolvedInstallationID(target, source, auth, cfg)},
-		codexClientMetadataEntry{key: codexClientMetadataSessionID, value: codexClientMetadataSessionIDValue(target, source, turnMetadata)},
-		codexClientMetadataEntry{key: codexClientMetadataThreadID, value: codexClientMetadataThreadIDValue(target, source, turnMetadata)},
-		codexClientMetadataEntry{key: codexClientMetadataTurnID, value: codexClientMetadataTurnIDValue(turnMetadata)},
-		codexClientMetadataEntry{key: codexClientMetadataWindowID, value: codexClientMetadataWindowIDValue(target, source, turnMetadata)},
-		codexClientMetadataEntry{key: codexClientMetadataSubagent, value: firstNonEmptyHeaderValue(target, source, codexWireHeaderOpenAISubagent)},
-		codexClientMetadataEntry{key: codexClientMetadataParentThreadID, value: firstNonEmptyHeaderValue(target, source, codexHeaderParentThreadID)},
-		codexClientMetadataEntry{key: codexClientMetadataTurnMetadata, value: turnMetadata},
-	)
-	if websocket {
-		dst = append(dst,
-			codexClientMetadataEntry{key: codexWSClientMetadataTraceparent, value: firstNonEmptyHeaderValue(target, source, "Traceparent")},
-			codexClientMetadataEntry{key: codexWSClientMetadataTracestate, value: firstNonEmptyHeaderValue(target, source, "Tracestate")},
-			codexClientMetadataEntry{key: codexClientMetadataWSStreamRequestStartMS, value: streamStartMS},
-			codexClientMetadataEntry{key: codexWSClientMetadataResponsesLite, value: firstNonEmptyHeaderValue(target, source, codexWireHeaderOpenAIInternalCodexResponsesLite)},
-		)
-	}
-	return dst
-}
-
-func codexClientMetadataSessionIDValue(target http.Header, source http.Header, turnMetadata string) string {
-	if value := codexSessionIdentityHeaderValue(target); value != "" {
-		return value
-	}
-	if value := codexSessionIdentityHeaderValue(source); value != "" {
-		return value
-	}
-	if turnMetadata == "" {
-		return ""
-	}
-	return strings.TrimSpace(gjson.Get(turnMetadata, "session_id").String())
-}
-
-func codexClientMetadataThreadIDValue(target http.Header, source http.Header, turnMetadata string) string {
-	if value := codexThreadIdentityHeaderValue(target); value != "" {
-		return value
-	}
-	if value := codexThreadIdentityHeaderValue(source); value != "" {
-		return value
-	}
-	if turnMetadata == "" {
-		return ""
-	}
-	return strings.TrimSpace(gjson.Get(turnMetadata, "thread_id").String())
-}
-
-func codexClientMetadataTurnIDValue(turnMetadata string) string {
-	if turnMetadata == "" {
-		return ""
-	}
-	return strings.TrimSpace(gjson.Get(turnMetadata, "turn_id").String())
-}
-
-func codexClientMetadataWindowIDValue(target http.Header, source http.Header, turnMetadata string) string {
-	if value := firstNonEmptyHeaderValue(target, source, codexHeaderWindowID); value != "" {
-		return value
-	}
-	if turnMetadata == "" {
-		return ""
-	}
-	return strings.TrimSpace(gjson.Get(turnMetadata, codexWindowIDMetadataPath).String())
-}
-
-func codexEnsureResponsesIdentityHeaders(target http.Header, source http.Header) {
-	if target == nil {
-		return
-	}
-	ensureHeaderWithPriority(target, source, codexHeaderParentThreadID, "", "")
-	ensureHeaderWithPriority(target, source, codexWireHeaderMemgenRequest, "", "")
-	ensureHeaderWithPriority(target, source, codexHeaderWindowID, "", "")
-	if trimHeaderValue(target, codexHeaderWindowID) == "" {
-		windowKey := codexThreadIdentityHeaderValue(target)
-		if windowKey == "" {
-			windowKey = codexThreadIdentityHeaderValue(source)
-		}
-		if windowKey == "" {
-			windowKey = codexSessionIdentityHeaderValue(target)
-		}
-		if windowKey == "" {
-			windowKey = codexSessionIdentityHeaderValue(source)
-		}
-		if windowKey != "" {
-			if windowID := codexCurrentWindowID(windowKey); windowID != "" {
-				codexSetSingleHeaderValue(target, codexHeaderWindowID, windowID)
-			}
-		}
-	}
 }
 
 func codexResetRequestBody(req *http.Request, body []byte) {
@@ -393,51 +207,6 @@ func codexBodyMayContainClientMetadata(body []byte) bool {
 	return bytes.Contains(body, codexClientMetadataJSONField) || bytes.IndexByte(body, '\\') >= 0
 }
 
-func codexSetClientMetadataAndResponseCreateType(body []byte, entries []codexClientMetadataEntry) []byte {
-	entries = codexNormalizeClientMetadataEntries(entries)
-	return codexSetClientMetadataAndResponseCreateTypeNormalized(body, entries)
-}
-
-func codexSetClientMetadataAndResponseCreateTypeNormalized(body []byte, entries []codexClientMetadataEntry) []byte {
-	metadata := codexGJSONGetImmutableBytes(body, "client_metadata")
-	requestType := codexGJSONGetImmutableBytes(body, "type")
-	if !metadata.Exists() && !requestType.Exists() {
-		if updated, ok := codexAppendTopLevelClientMetadataObjectAndResponseCreateType(body, entries); ok {
-			return updated
-		}
-	}
-	return codexSetClientMetadataNormalized(body, entries, true)
-}
-
-func codexSetClientMetadataAndPromptCacheKeyNormalized(body []byte, entries []codexClientMetadataEntry, promptCacheKey string) []byte {
-	promptCacheKey = strings.TrimSpace(promptCacheKey)
-	if promptCacheKey == "" {
-		return codexSetClientMetadataNormalized(body, entries, true)
-	}
-	existingPromptCacheKey := codexGJSONGetImmutableBytes(body, "prompt_cache_key")
-	if len(entries) > 0 &&
-		!existingPromptCacheKey.Exists() &&
-		!codexBodyMayContainClientMetadata(body) {
-		if updated, ok := codexAppendTopLevelPromptCacheKeyAndClientMetadataObject(body, promptCacheKey, entries); ok {
-			return updated
-		}
-	}
-	body = codexSetClientMetadataNormalized(body, entries, true)
-	if existingPromptCacheKey.Exists() && existingPromptCacheKey.Type == gjson.String && existingPromptCacheKey.String() == promptCacheKey {
-		return body
-	}
-	if !existingPromptCacheKey.Exists() {
-		if updated, ok := codexAppendTopLevelStringField(body, "prompt_cache_key", promptCacheKey); ok {
-			return updated
-		}
-	}
-	updated, err := sjson.SetBytes(body, "prompt_cache_key", promptCacheKey)
-	if err != nil {
-		return body
-	}
-	return updated
-}
-
 func codexReplaceClientMetadataRaw(body []byte, metadata gjson.Result, metadataBody []byte) ([]byte, bool) {
 	start, end, ok := codexJSONResultRawRange(body, metadata)
 	if !ok {
@@ -482,99 +251,6 @@ func codexAppendTopLevelClientMetadataObject(body []byte, entries []codexClientM
 		wrote = true
 	}
 	updated = append(updated, '}', '}')
-	updated = append(updated, suffix...)
-	return updated, true
-}
-
-func codexAppendTopLevelPromptCacheKeyAndClientMetadataObject(body []byte, promptCacheKey string, entries []codexClientMetadataEntry) ([]byte, bool) {
-	fieldCount, fieldsCap := codexClientMetadataOverrideFieldsCapacity(entries)
-	if fieldCount == 0 || promptCacheKey == "" {
-		return nil, false
-	}
-	trimmed, suffix, hasFields, ok := codexPrepareTopLevelObjectAppend(body)
-	if !ok {
-		return nil, false
-	}
-
-	extra := codexJSONStringCapacity("prompt_cache_key") + codexJSONStringCapacity(promptCacheKey) + 1
-	extra += codexJSONStringCapacity("client_metadata") + fieldsCap + 4
-	if hasFields {
-		extra++
-	}
-	updated := make([]byte, 0, len(body)+extra)
-	updated = append(updated, trimmed[:len(trimmed)-1]...)
-	if hasFields {
-		updated = append(updated, ',')
-	}
-	updated = codexAppendJSONString(updated, "prompt_cache_key")
-	updated = append(updated, ':')
-	updated = codexAppendJSONString(updated, promptCacheKey)
-	updated = append(updated, ',')
-	updated = codexAppendJSONString(updated, "client_metadata")
-	updated = append(updated, ':', '{')
-	for i, entry := range entries {
-		if i > 0 {
-			updated = append(updated, ',')
-		}
-		updated = codexAppendJSONString(updated, entry.key)
-		updated = append(updated, ':')
-		updated = codexAppendJSONString(updated, entry.value)
-	}
-	updated = append(updated, '}', '}')
-	updated = append(updated, suffix...)
-	return updated, true
-}
-
-func codexAppendTopLevelClientMetadataObjectAndResponseCreateType(body []byte, entries []codexClientMetadataEntry) ([]byte, bool) {
-	return codexAppendTopLevelPromptCacheKeyClientMetadataObjectAndResponseCreateType(body, "", entries)
-}
-
-func codexAppendTopLevelPromptCacheKeyClientMetadataObjectAndResponseCreateType(body []byte, promptCacheKey string, entries []codexClientMetadataEntry) ([]byte, bool) {
-	fieldCount, fieldsCap := codexClientMetadataOverrideFieldsCapacity(entries)
-	if fieldCount == 0 {
-		return nil, false
-	}
-	trimmed, suffix, hasFields, ok := codexPrepareTopLevelObjectAppend(body)
-	if !ok {
-		return nil, false
-	}
-
-	extra := codexJSONStringCapacity("client_metadata") + fieldsCap + 3
-	extra += codexJSONStringCapacity("type") + codexJSONStringCapacity("response.create") + 2
-	if promptCacheKey != "" {
-		extra += codexJSONStringCapacity("prompt_cache_key") + codexJSONStringCapacity(promptCacheKey) + 2
-	}
-	if hasFields {
-		extra++
-	}
-	updated := make([]byte, 0, len(body)+extra)
-	updated = append(updated, trimmed[:len(trimmed)-1]...)
-	if hasFields {
-		updated = append(updated, ',')
-	}
-	if promptCacheKey != "" {
-		updated = codexAppendJSONString(updated, "prompt_cache_key")
-		updated = append(updated, ':')
-		updated = codexAppendJSONString(updated, promptCacheKey)
-		updated = append(updated, ',')
-	}
-	updated = codexAppendJSONString(updated, "client_metadata")
-	updated = append(updated, ':', '{')
-	wrote := false
-	for _, entry := range entries {
-		if wrote {
-			updated = append(updated, ',')
-		}
-		updated = codexAppendJSONString(updated, entry.key)
-		updated = append(updated, ':')
-		updated = codexAppendJSONString(updated, entry.value)
-		wrote = true
-	}
-	updated = append(updated, '}', ',')
-	updated = codexAppendJSONString(updated, "type")
-	updated = append(updated, ':')
-	updated = codexAppendJSONString(updated, "response.create")
-	updated = append(updated, '}')
 	updated = append(updated, suffix...)
 	return updated, true
 }
@@ -761,18 +437,6 @@ func codexNormalizeClientMetadataEntries(entries []codexClientMetadataEntry) []c
 	return entries[:write]
 }
 
-func codexCompactClientMetadataEntries(entries []codexClientMetadataEntry) []codexClientMetadataEntry {
-	write := 0
-	for _, entry := range entries {
-		if entry.key == "" || entry.value == "" {
-			continue
-		}
-		entries[write] = entry
-		write++
-	}
-	return entries[:write]
-}
-
 func codexClientMetadataHasLaterOverride(entries []codexClientMetadataEntry, index int, key string) bool {
 	key = strings.TrimSpace(key)
 	for i := index + 1; i < len(entries); i++ {
@@ -872,61 +536,4 @@ func codexJSONStringCapacity(value string) int {
 		}
 	}
 	return capacity
-}
-
-func codexResolvedInstallationID(target http.Header, source http.Header, auth *cliproxyauth.Auth, cfg *config.Config) string {
-	if id := firstNonEmptyHeaderValue(target, nil, codexHeaderInstallationID); id != "" {
-		return id
-	}
-	if cfg != nil {
-		if id := strings.TrimSpace(cfg.CodexHeaderDefaults.InstallationID); id != "" {
-			return id
-		}
-	}
-	if id := codexAuthStringValue(auth, []string{
-		"header:x-codex-installation-id",
-		"header:X-Codex-Installation-Id",
-		"x-codex-installation-id",
-		"installation_id",
-		"codex_installation_id",
-	}); id != "" {
-		return id
-	}
-	if id := firstNonEmptyHeaderValue(nil, source, codexHeaderInstallationID); id != "" {
-		return id
-	}
-	if id := strings.TrimSpace(os.Getenv("CODEX_INSTALLATION_ID")); id != "" {
-		return id
-	}
-	return codexDefaultInstallationID()
-}
-
-func codexDefaultInstallationID() string {
-	codexInstallationIDOnce.Do(func() {
-		codexInstallationID = uuid.NewString()
-	})
-	return codexInstallationID
-}
-
-func codexAuthStringValue(auth *cliproxyauth.Auth, keys []string) string {
-	if auth == nil {
-		return ""
-	}
-	if auth.Attributes != nil {
-		for _, key := range keys {
-			if value := strings.TrimSpace(auth.Attributes[key]); value != "" {
-				return value
-			}
-		}
-	}
-	if auth.Metadata != nil {
-		for _, key := range keys {
-			if value, ok := auth.Metadata[key].(string); ok {
-				if trimmed := strings.TrimSpace(value); trimmed != "" {
-					return trimmed
-				}
-			}
-		}
-	}
-	return ""
 }

@@ -1,7 +1,10 @@
 package synthesizer
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +36,10 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 
 	entries, err := os.ReadDir(ctx.AuthDir)
 	if err != nil {
-		// Not an error if directory doesn't exist
+		// A missing directory is empty; other failures are incomplete snapshots.
+		if !errors.Is(err, fs.ErrNotExist) {
+			ctx.RecordIncompleteFile(ctx.AuthDir)
+		}
 		return out, nil
 	}
 
@@ -47,7 +53,10 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 		}
 		full := filepath.Join(ctx.AuthDir, name)
 		data, errRead := os.ReadFile(full)
-		if errRead != nil || len(data) == 0 {
+		if errRead != nil || len(data) == 0 || !json.Valid(data) {
+			if !errors.Is(errRead, fs.ErrNotExist) {
+				ctx.RecordIncompleteFile(full)
+			}
 			continue
 		}
 		auths := synthesizeFileAuths(ctx, full, data)
@@ -235,7 +244,7 @@ func SynthesizeGeminiVirtualAuths(primary *coreauth.Auth, metadata map[string]an
 		if proxy := strings.TrimSpace(primary.ProxyURL); proxy != "" {
 			metadataCopy["proxy_url"] = proxy
 		}
-		virtuals = append(virtuals, &coreauth.Auth{
+		virtual := &coreauth.Auth{
 			ID:         buildGeminiVirtualID(primary.ID, projectID),
 			Provider:   "gemini-cli",
 			Label:      fmt.Sprintf("%s [%s]", label, projectID),
@@ -247,7 +256,9 @@ func SynthesizeGeminiVirtualAuths(primary *coreauth.Auth, metadata map[string]an
 			CreatedAt:  primary.CreatedAt,
 			UpdatedAt:  primary.UpdatedAt,
 			Runtime:    geminicli.NewVirtualCredential(projectID, shared),
-		})
+		}
+		coreauth.SetOAuthModelAliasesAttribute(virtual, coreauth.OAuthModelAliasesFromAttributes(primary.Attributes))
+		virtuals = append(virtuals, virtual)
 	}
 	return virtuals
 }

@@ -2,6 +2,7 @@
 package clienterror
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,51 @@ import (
 
 	"github.com/tidwall/gjson"
 )
+
+// GeminiFilterBlockMessagePrefix is the leading text of Gemini's mid-stream content filter block frame.
+const GeminiFilterBlockMessagePrefix = "This request was blocked by Gemini's filters."
+
+// GeminiFilterBlockPolicyURL is the policy URL embedded in Gemini's filter block frame.
+const GeminiFilterBlockPolicyURL = "https://policies.google.com/terms/generative-ai/use-policy"
+
+// GeminiFilterBlockMessage reports whether a payload is the synthetic mid-stream
+// filter frame injected by Gemini without normal response metadata.
+func GeminiFilterBlockMessage(payload []byte) (string, bool) {
+	if len(payload) == 0 || !bytes.Contains(payload, []byte(GeminiFilterBlockMessagePrefix)) || !gjson.ValidBytes(payload) {
+		return "", false
+	}
+	for _, path := range []string{"responseId", "response.responseId", "modelVersion", "response.modelVersion", "usageMetadata", "response.usageMetadata", "cpaUsageMetadata", "response.cpaUsageMetadata"} {
+		if gjson.GetBytes(payload, path).Exists() {
+			return "", false
+		}
+	}
+	for _, cPath := range []string{"candidates", "response.candidates"} {
+		candidates := gjson.GetBytes(payload, cPath)
+		if !candidates.Exists() || candidates.Get("1").Exists() {
+			continue
+		}
+		candidate := candidates.Get("0")
+		if !candidate.Exists() || strings.TrimSpace(candidate.Get("content.role").String()) != "" {
+			continue
+		}
+		if strings.TrimSpace(candidate.Get("finishReason").String()) != "" || candidate.Get("index").Exists() || candidate.Get("safetyRatings").Exists() || candidate.Get("citationMetadata").Exists() {
+			continue
+		}
+		parts := candidate.Get("content.parts")
+		if !parts.Exists() || parts.Get("1").Exists() {
+			continue
+		}
+		part := parts.Get("0")
+		if part.Get("thought").Exists() || part.Get("thoughtSignature").Exists() || part.Get("functionCall").Exists() {
+			continue
+		}
+		text := strings.TrimSpace(part.Get("text").String())
+		if strings.HasPrefix(text, GeminiFilterBlockMessagePrefix) && strings.Contains(text, GeminiFilterBlockPolicyURL) {
+			return text, true
+		}
+	}
+	return "", false
+}
 
 // StatusClientClosedRequest is the nginx-style status for a canceled client request.
 const StatusClientClosedRequest = 499

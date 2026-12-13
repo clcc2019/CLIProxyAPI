@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -51,6 +52,54 @@ func (cfg *Config) SanitizePayloadRules() {
 	}
 	cfg.Payload.DefaultRaw = sanitizePayloadRawRules(cfg.Payload.DefaultRaw, "default-raw")
 	cfg.Payload.OverrideRaw = sanitizePayloadRawRules(cfg.Payload.OverrideRaw, "override-raw")
+	cfg.Payload.Replace = sanitizePayloadReplaceRules(cfg.Payload.Replace)
+}
+
+func sanitizePayloadReplaceRules(rules []PayloadReplaceRule) []PayloadReplaceRule {
+	if len(rules) == 0 {
+		return rules
+	}
+	out := make([]PayloadReplaceRule, 0, len(rules))
+	for index := range rules {
+		rule := rules[index]
+		rule.Target.Role = strings.ToLower(strings.TrimSpace(rule.Target.Role))
+		for i := range rule.Target.Paths {
+			rule.Target.Paths[i] = strings.TrimSpace(rule.Target.Paths[i])
+		}
+		replacements := make([]PayloadReplacement, 0, len(rule.Replacements))
+		for replacementIndex, replacement := range rule.Replacements {
+			pattern, _, isRegex, ok := replacement.Resolve()
+			if !ok {
+				log.WithFields(log.Fields{
+					"section":           "replace",
+					"rule_index":        index + 1,
+					"replacement_index": replacementIndex + 1,
+				}).Warn("payload replacement dropped: invalid entry")
+				continue
+			}
+			if isRegex {
+				if _, errCompile := regexp.Compile(pattern); errCompile != nil {
+					log.WithFields(log.Fields{
+						"section":           "replace",
+						"rule_index":        index + 1,
+						"replacement_index": replacementIndex + 1,
+					}).Warn("payload replacement dropped: invalid RE2 pattern")
+					continue
+				}
+			}
+			replacements = append(replacements, replacement)
+		}
+		rule.Replacements = replacements
+		if errValidate := rule.Validate(); errValidate != nil {
+			log.WithFields(log.Fields{
+				"section":    "replace",
+				"rule_index": index + 1,
+			}).WithError(errValidate).Warn("payload replacement rule dropped")
+			continue
+		}
+		out = append(out, rule)
+	}
+	return out
 }
 
 func sanitizePayloadRawRules(rules []PayloadRule, section string) []PayloadRule {
@@ -107,9 +156,6 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	}
 	cfg.CodexHeaderDefaults.UserAgent = strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent)
 	cfg.CodexHeaderDefaults.BetaFeatures = strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
-	cfg.CodexHeaderDefaults.InstallationID = strings.TrimSpace(cfg.CodexHeaderDefaults.InstallationID)
-	cfg.CodexHeaderDefaults.Originator = strings.TrimSpace(cfg.CodexHeaderDefaults.Originator)
-	cfg.CodexHeaderDefaults.Residency = strings.TrimSpace(cfg.CodexHeaderDefaults.Residency)
 }
 
 // SanitizeClaudeHeaderDefaults trims surrounding whitespace from the
@@ -171,36 +217,6 @@ func (cfg *Config) SanitizeOAuthModelAlias() {
 		}
 	}
 	cfg.OAuthModelAlias = out
-}
-
-// SanitizeModelAliases trims global model aliases and keeps the first rule for each alias.
-func (cfg *Config) SanitizeModelAliases() {
-	if cfg == nil || len(cfg.ModelAliases) == 0 {
-		if cfg != nil {
-			cfg.ModelAliases = nil
-		}
-		return
-	}
-	out := make([]ModelAlias, 0, len(cfg.ModelAliases))
-	seen := make(map[string]struct{}, len(cfg.ModelAliases))
-	for _, entry := range cfg.ModelAliases {
-		name := strings.TrimSpace(entry.Name)
-		alias := strings.TrimSpace(entry.Alias)
-		if name == "" || alias == "" || strings.EqualFold(name, alias) {
-			continue
-		}
-		key := strings.ToLower(alias)
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, ModelAlias{Name: name, Alias: alias, Fork: entry.Fork})
-	}
-	if len(out) == 0 {
-		cfg.ModelAliases = nil
-		return
-	}
-	cfg.ModelAliases = out
 }
 
 func sanitizeOAuthModelAliasReasoningEffort(efforts map[string]string) map[string]string {
@@ -320,9 +336,21 @@ func (cfg *Config) SanitizeGeminiKeys() {
 	if cfg == nil {
 		return
 	}
-	seen := make(map[string]struct{}, len(cfg.GeminiKey))
-	out := cfg.GeminiKey[:0]
-	for _, entry := range cfg.GeminiKey {
+	cfg.GeminiKey = sanitizeGeminiKeyEntries(cfg.GeminiKey)
+}
+
+// SanitizeInteractionsKeys normalizes and deduplicates native Interactions API keys.
+func (cfg *Config) SanitizeInteractionsKeys() {
+	if cfg == nil {
+		return
+	}
+	cfg.InteractionsKey = sanitizeGeminiKeyEntries(cfg.InteractionsKey)
+}
+
+func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
+	seen := make(map[string]struct{}, len(entries))
+	out := entries[:0]
+	for _, entry := range entries {
 		entry.APIKey = strings.TrimSpace(entry.APIKey)
 		if entry.APIKey == "" {
 			continue
@@ -339,7 +367,7 @@ func (cfg *Config) SanitizeGeminiKeys() {
 		seen[key] = struct{}{}
 		out = append(out, entry)
 	}
-	cfg.GeminiKey = out
+	return out
 }
 
 func normalizeModelPrefix(prefix string) string {

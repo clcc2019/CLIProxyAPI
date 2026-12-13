@@ -19,10 +19,9 @@ import (
 )
 
 const (
-	codexHTTPMaxRequestRetries    = 4
-	codexHTTPMaxStreamReadRetries = 5
-	codexHTTPRetryBaseDelay       = 200 * time.Millisecond
-	codexHTTPRetryDrainLimit      = 64 << 10
+	codexHTTPMaxRequestRetries = 4
+	codexHTTPRetryBaseDelay    = 200 * time.Millisecond
+	codexHTTPRetryDrainLimit   = 64 << 10
 )
 
 var codexHTTPRetryableTransportMarkers = []string{

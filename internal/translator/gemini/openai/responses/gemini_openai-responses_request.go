@@ -1,9 +1,9 @@
 package responses
 
 import (
-	"encoding/json"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
@@ -13,449 +13,907 @@ import (
 
 const geminiResponsesThoughtSignature = "skip_thought_signature_validator"
 
+// ConvertOpenAIResponsesRequestToGemini translates an OpenAI Responses request
+// into Gemini generateContent JSON. Unsupported attachment-only user turns are
+// dropped, while supported text in the same turn is still preserved.
 func ConvertOpenAIResponsesRequestToGemini(modelName string, inputRawJSON []byte, stream bool) []byte {
-	rawJSON := inputRawJSON
+	root := gjson.ParseBytes(inputRawJSON)
+	_ = stream
 
-	// Note: modelName and stream parameters are part of the fixed method signature
-	_ = modelName // Unused but required by interface
-	_ = stream    // Unused but required by interface
-
-	// Base Gemini API template (do not include thinkingConfig by default)
+	functionDeclarations, forwardMap, _ := util.BuildGeminiFunctionDeclarations(root)
 	out := []byte(`{"contents":[]}`)
 
-	root := gjson.ParseBytes(rawJSON)
-
-	// Extract system instruction from OpenAI "instructions" field
-	if instructions := root.Get("instructions"); instructions.Exists() {
-		systemInstr := []byte(`{"parts":[{"text":""}]}`)
-		systemInstr, _ = sjson.SetBytes(systemInstr, "parts.0.text", instructions.String())
-		out, _ = sjson.SetRawBytes(out, "systemInstruction", systemInstr)
+	hasGoogleSearch := false
+	if HasResponsesWebSearchTool(root) && ModelSupportsWebSearch(modelName) && AllowsResponsesWebSearchToolChoice(root) {
+		googleSearch := []byte(`{"googleSearch":{}}`)
+		if domains := ExtractResponsesWebSearchAllowedDomains(root); len(domains) > 0 {
+			googleSearch, _ = sjson.SetBytes(googleSearch, "googleSearch.includedDomains", domains)
+		}
+		out, _ = sjson.SetRawBytes(out, "tools.-1", googleSearch)
+		hasGoogleSearch = true
+	}
+	if len(functionDeclarations) > 0 {
+		functionBlock := []byte(`{"functionDeclarations":[]}`)
+		for _, declaration := range functionDeclarations {
+			functionBlock, _ = sjson.SetRawBytes(functionBlock, "functionDeclarations.-1", declaration)
+		}
+		out, _ = sjson.SetRawBytes(out, "tools.-1", functionBlock)
+		if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
+			if toolConfig, ok := util.ConvertResponsesToolChoiceToGemini(toolChoice, forwardMap); ok {
+				out, _ = sjson.SetRawBytes(out, "toolConfig.functionCallingConfig", toolConfig)
+			}
+		}
+	}
+	if hasGoogleSearch && len(functionDeclarations) > 0 {
+		out, _ = sjson.SetBytes(out, "toolConfig.includeServerSideToolInvocations", true)
 	}
 
-	// Convert input messages to Gemini contents format
-	if input := root.Get("input"); input.Exists() && input.IsArray() {
-		items := input.Array()
+	systemParts := make([][]byte, 0, 2)
+	if instructions := root.Get("instructions"); instructions.Exists() {
+		systemParts = append(systemParts, geminiTextPart(instructions.String()))
+	}
 
-		// Normalize consecutive function calls and outputs so each call is immediately followed by its response
-		normalized := make([]gjson.Result, 0, len(items))
-		for i := 0; i < len(items); {
+	items := normalizeResponsesToolSearchItems(root.Get("input"), forwardMap)
+	items = normalizeResponsesCarrierItems(items)
+	items = normalizeResponsesCallIDs(items)
+	functionNamesByCallID := make(map[string]string)
+	for _, item := range items {
+		if !isResponsesToolCall(item) {
+			continue
+		}
+		if callID := responsesCallID(item); callID != "" {
+			functionNamesByCallID[callID] = responsesFunctionCallName(item, forwardMap)
+		}
+	}
+
+	contents := make([][]byte, 0, len(items)+2)
+	pendingCallIDs := make([]string, 0)
+	pendingDeveloperParts := make([][]byte, 0)
+	hasConversation := false
+	reasoningText := ""
+	reasoningSignature := ""
+	reasoningPresent := false
+
+	flushReasoning := func(parts *[][]byte) {
+		if !reasoningPresent {
+			return
+		}
+		thought := []byte(`{"text":"","thought":true}`)
+		if reasoningText != "" {
+			thought, _ = sjson.SetBytes(thought, "text", reasoningText)
+		}
+		if reasoningSignature != "" {
+			thought, _ = sjson.SetBytes(thought, "thoughtSignature", reasoningSignature)
+		}
+		*parts = append(*parts, thought)
+		reasoningText = ""
+		reasoningSignature = ""
+		reasoningPresent = false
+	}
+	flushSyntheticToolOutputs := func() {
+		if len(pendingCallIDs) == 0 {
+			return
+		}
+		parts := make([][]byte, 0, len(pendingCallIDs))
+		for _, callID := range pendingCallIDs {
+			parts = append(parts, buildSyntheticFunctionResponse(callID, functionNamesByCallID))
+		}
+		contents = append(contents, geminiContent("user", parts))
+		pendingCallIDs = pendingCallIDs[:0]
+	}
+	flushDeveloperParts := func() {
+		if len(pendingDeveloperParts) == 0 {
+			return
+		}
+		contents = append(contents, geminiContent("user", pendingDeveloperParts))
+		pendingDeveloperParts = nil
+	}
+
+	if input := root.Get("input"); input.Type == gjson.String {
+		contents = append(contents, geminiContent("user", [][]byte{geminiTextPart(input.String())}))
+	} else {
+		for i := 0; i < len(items); i++ {
 			item := items[i]
 			itemType := item.Get("type").String()
 			itemRole := item.Get("role").String()
 			if itemType == "" && itemRole != "" {
 				itemType = "message"
-			}
-
-			if itemType == "function_call" {
-				var calls []gjson.Result
-				var outputs []gjson.Result
-
-				for i < len(items) {
-					next := items[i]
-					nextType := next.Get("type").String()
-					nextRole := next.Get("role").String()
-					if nextType == "" && nextRole != "" {
-						nextType = "message"
-					}
-					if nextType != "function_call" {
-						break
-					}
-					calls = append(calls, next)
-					i++
-				}
-
-				for i < len(items) {
-					next := items[i]
-					nextType := next.Get("type").String()
-					nextRole := next.Get("role").String()
-					if nextType == "" && nextRole != "" {
-						nextType = "message"
-					}
-					if nextType != "function_call_output" {
-						break
-					}
-					outputs = append(outputs, next)
-					i++
-				}
-
-				if len(calls) > 0 {
-					outputMap := make(map[string]gjson.Result, len(outputs))
-					for _, outItem := range outputs {
-						outputMap[outItem.Get("call_id").String()] = outItem
-					}
-					for _, call := range calls {
-						normalized = append(normalized, call)
-						callID := call.Get("call_id").String()
-						if resp, ok := outputMap[callID]; ok {
-							normalized = append(normalized, resp)
-							delete(outputMap, callID)
-						}
-					}
-					for _, outItem := range outputs {
-						if _, ok := outputMap[outItem.Get("call_id").String()]; ok {
-							normalized = append(normalized, outItem)
-						}
-					}
-					continue
-				}
-			}
-
-			if itemType == "function_call_output" {
-				normalized = append(normalized, item)
-				i++
-				continue
-			}
-
-			normalized = append(normalized, item)
-			i++
-		}
-
-		for _, item := range normalized {
-			itemType := item.Get("type").String()
-			itemRole := item.Get("role").String()
-			if itemType == "" && itemRole != "" {
+			} else if isResponsesContentPartType(itemType) && itemRole == "" {
 				itemType = "message"
+				itemRole = "user"
 			}
 
 			switch itemType {
 			case "message":
-				if strings.EqualFold(itemRole, "system") || strings.EqualFold(itemRole, "developer") {
-					if contentArray := item.Get("content"); contentArray.Exists() {
-						systemInstr := []byte(`{"parts":[]}`)
-						if systemInstructionResult := gjson.GetBytes(out, "systemInstruction"); systemInstructionResult.Exists() {
-							systemInstr = []byte(systemInstructionResult.Raw)
-						}
-
-						if contentArray.IsArray() {
-							contentArray.ForEach(func(_, contentItem gjson.Result) bool {
-								part := []byte(`{"text":""}`)
-								text := contentItem.Get("text").String()
-								part, _ = sjson.SetBytes(part, "text", text)
-								systemInstr, _ = sjson.SetRawBytes(systemInstr, "parts.-1", part)
-								return true
-							})
-						} else if contentArray.Type == gjson.String {
-							part := []byte(`{"text":""}`)
-							part, _ = sjson.SetBytes(part, "text", contentArray.String())
-							systemInstr, _ = sjson.SetRawBytes(systemInstr, "parts.-1", part)
-						}
-
-						if gjson.GetBytes(systemInstr, "parts.#").Int() > 0 {
-							out, _ = sjson.SetRawBytes(out, "systemInstruction", systemInstr)
-						}
+				textSignatures := make([]string, 0)
+				for _, signature := range item.Get(geminiResponsesTextSignatureField).Array() {
+					if normalized := compatibleGeminiResponsesSignature(signature.String(), geminiResponsesCarrierText); normalized != "" {
+						textSignatures = append(textSignatures, normalized)
+					}
+				}
+				textSignatureIndex := 0
+				isInstruction := strings.EqualFold(itemRole, "system") || strings.EqualFold(itemRole, "developer")
+				if isInstruction && !hasConversation {
+					for _, part := range responsesSystemTextParts(item.Get("content")) {
+						systemParts = append(systemParts, geminiTextPart(part))
+					}
+					continue
+				}
+				if isInstruction {
+					texts := responsesSystemTextParts(item.Get("content"))
+					if len(texts) == 0 {
+						continue
+					}
+					part := geminiTextPart(systemReminderText(strings.Join(texts, "\n")))
+					if len(pendingCallIDs) > 0 {
+						pendingDeveloperParts = append(pendingDeveloperParts, part)
+					} else {
+						flushReasoning(&contents)
+						contents = append(contents, geminiContent("user", [][]byte{part}))
 					}
 					continue
 				}
 
-				// Handle regular messages
-				// Note: In Responses format, model outputs may appear as content items with type "output_text"
-				// even when the message.role is "user". We split such items into distinct Gemini messages
-				// with roles derived from the content type to match docs/convert-2.md.
-				if contentArray := item.Get("content"); contentArray.Exists() && contentArray.IsArray() {
-					currentRole := ""
-					currentParts := make([][]byte, 0)
+				hasConversation = true
+				partsToProcess, consumed := responsesMessageParts(items, i, item)
+				if consumed > 0 {
+					i += consumed
+				}
+				if responsesMessageIsUser(itemRole, partsToProcess) {
+					hasFutureOutput := false
+					for _, callID := range pendingCallIDs {
+						if responsesHasMatchingOutput(items[i+1:], callID) {
+							hasFutureOutput = true
+							break
+						}
+					}
+					if !hasFutureOutput {
+						flushSyntheticToolOutputs()
+					}
+					flushDeveloperParts()
+				}
 
-					flush := func() {
-						if currentRole == "" || len(currentParts) == 0 {
-							currentParts = currentParts[:0]
-							return
+				if len(partsToProcess) == 0 {
+					if content := item.Get("content"); content.Type == gjson.String && strings.TrimSpace(content.String()) != "" {
+						flushReasoning(&contents)
+						role := responsesEffectiveRole(itemRole, "")
+						part := geminiTextPart(content.String())
+						if role == "model" && textSignatureIndex < len(textSignatures) {
+							part = geminiTextPartWithSignature(content.String(), textSignatures[textSignatureIndex])
+							textSignatureIndex++
 						}
-						one := []byte(`{"role":"","parts":[]}`)
-						one, _ = sjson.SetBytes(one, "role", currentRole)
-						for _, part := range currentParts {
-							one, _ = sjson.SetRawBytes(one, "parts.-1", part)
-						}
-						out, _ = sjson.SetRawBytes(out, "contents.-1", one)
+						contents = append(contents, geminiContent(role, [][]byte{part}))
+					}
+					continue
+				}
+
+				currentRole := ""
+				currentParts := make([][]byte, 0, len(partsToProcess))
+				flushMessage := func() {
+					if currentRole == "" || len(currentParts) == 0 {
 						currentParts = currentParts[:0]
+						return
+					}
+					if currentRole == "model" {
+						flushReasoning(&currentParts)
+					}
+					contents = append(contents, geminiContent(currentRole, currentParts))
+					currentParts = currentParts[:0]
+				}
+				for _, contentItem := range partsToProcess {
+					contentType := contentItem.Get("type").String()
+					if contentType == "" {
+						contentType = "input_text"
+					}
+					role := responsesEffectiveRole(itemRole, contentType)
+					if currentRole != "" && role != currentRole {
+						flushMessage()
+						currentRole = ""
+					}
+					if currentRole == "" {
+						currentRole = role
 					}
 
-					contentArray.ForEach(func(_, contentItem gjson.Result) bool {
-						contentType := contentItem.Get("type").String()
-						if contentType == "" {
-							contentType = "input_text"
-						}
-
-						effRole := "user"
-						if itemRole != "" {
-							switch strings.ToLower(itemRole) {
-							case "assistant", "model":
-								effRole = "model"
-							default:
-								effRole = strings.ToLower(itemRole)
-							}
-						}
-						if contentType == "output_text" {
-							effRole = "model"
-						}
-						if effRole == "assistant" {
-							effRole = "model"
-						}
-
-						if currentRole != "" && effRole != currentRole {
-							flush()
-							currentRole = ""
-						}
-						if currentRole == "" {
-							currentRole = effRole
-						}
-
-						var partJSON []byte
-						switch contentType {
-						case "input_text", "output_text":
-							if text := contentItem.Get("text"); text.Exists() {
-								partJSON = []byte(`{"text":""}`)
-								partJSON, _ = sjson.SetBytes(partJSON, "text", text.String())
-							}
-						case "input_image":
-							imageURL := contentItem.Get("image_url").String()
-							if imageURL == "" {
-								imageURL = contentItem.Get("url").String()
-							}
-							if imageURL != "" {
-								mimeType := "application/octet-stream"
-								data := ""
-								if strings.HasPrefix(imageURL, "data:") {
-									trimmed := strings.TrimPrefix(imageURL, "data:")
-									mediaAndData := strings.SplitN(trimmed, ";base64,", 2)
-									if len(mediaAndData) == 2 {
-										if mediaAndData[0] != "" {
-											mimeType = mediaAndData[0]
-										}
-										data = mediaAndData[1]
-									} else {
-										mediaAndData = strings.SplitN(trimmed, ",", 2)
-										if len(mediaAndData) == 2 {
-											if mediaAndData[0] != "" {
-												mimeType = mediaAndData[0]
-											}
-											data = mediaAndData[1]
-										}
-									}
-								}
-								if data != "" {
-									partJSON = []byte(`{"inline_data":{"mime_type":"","data":""}}`)
-									partJSON, _ = sjson.SetBytes(partJSON, "inline_data.mime_type", mimeType)
-									partJSON, _ = sjson.SetBytes(partJSON, "inline_data.data", data)
+					var part []byte
+					switch contentType {
+					case "input_text", "output_text", "text":
+						if text := contentItem.Get("text"); text.Exists() {
+							if text.String() != "" {
+								part = geminiTextPart(text.String())
+								if role == "model" && textSignatureIndex < len(textSignatures) {
+									part = geminiTextPartWithSignature(text.String(), textSignatures[textSignatureIndex])
+									textSignatureIndex++
 								}
 							}
-						case "input_audio":
-							audioData := contentItem.Get("data").String()
-							audioFormat := contentItem.Get("format").String()
-							if audioData != "" {
-								audioMimeMap := map[string]string{
-									"mp3":       "audio/mpeg",
-									"wav":       "audio/wav",
-									"ogg":       "audio/ogg",
-									"flac":      "audio/flac",
-									"aac":       "audio/aac",
-									"webm":      "audio/webm",
-									"pcm16":     "audio/pcm",
-									"g711_ulaw": "audio/basic",
-									"g711_alaw": "audio/basic",
-								}
-								mimeType := "audio/wav"
-								if audioFormat != "" {
-									if mapped, ok := audioMimeMap[audioFormat]; ok {
-										mimeType = mapped
-									} else {
-										mimeType = "audio/" + audioFormat
-									}
-								}
-								partJSON = []byte(`{"inline_data":{"mime_type":"","data":""}}`)
-								partJSON, _ = sjson.SetBytes(partJSON, "inline_data.mime_type", mimeType)
-								partJSON, _ = sjson.SetBytes(partJSON, "inline_data.data", audioData)
-							}
 						}
-
-						if len(partJSON) > 0 {
-							currentParts = append(currentParts, partJSON)
-						}
-						return true
-					})
-
-					flush()
-				} else if contentArray.Type == gjson.String {
-					effRole := "user"
-					if itemRole != "" {
-						switch strings.ToLower(itemRole) {
-						case "assistant", "model":
-							effRole = "model"
-						default:
-							effRole = strings.ToLower(itemRole)
+					default:
+						if parsed, ok := openAIResponsesPartFromBlock(contentItem); ok {
+							part = parsed
 						}
 					}
-
-					one := []byte(`{"role":"","parts":[{"text":""}]}`)
-					one, _ = sjson.SetBytes(one, "role", effRole)
-					one, _ = sjson.SetBytes(one, "parts.0.text", contentArray.String())
-					out, _ = sjson.SetRawBytes(out, "contents.-1", one)
-				}
-
-			case "function_call":
-				// Handle function calls - convert to model message with functionCall
-				name := util.SanitizeFunctionName(item.Get("name").String())
-				arguments := item.Get("arguments").String()
-
-				modelContent := []byte(`{"role":"model","parts":[]}`)
-				functionCall := []byte(`{"functionCall":{"name":"","args":{}}}`)
-				functionCall, _ = sjson.SetBytes(functionCall, "functionCall.name", name)
-				functionCall, _ = sjson.SetBytes(functionCall, "thoughtSignature", geminiResponsesThoughtSignature)
-				functionCall, _ = sjson.SetBytes(functionCall, "functionCall.id", item.Get("call_id").String())
-
-				// Parse arguments JSON string and set as args object
-				if arguments != "" {
-					argsResult := gjson.Parse(arguments)
-					functionCall, _ = sjson.SetRawBytes(functionCall, "functionCall.args", []byte(argsResult.Raw))
-				}
-
-				modelContent, _ = sjson.SetRawBytes(modelContent, "parts.-1", functionCall)
-				out, _ = sjson.SetRawBytes(out, "contents.-1", modelContent)
-
-			case "function_call_output":
-				// Handle function call outputs - convert to function message with functionResponse
-				callID := item.Get("call_id").String()
-				// Use .Raw to preserve the JSON encoding (includes quotes for strings)
-				outputRaw := item.Get("output").Str
-
-				functionContent := []byte(`{"role":"function","parts":[]}`)
-				functionResponse := []byte(`{"functionResponse":{"name":"","response":{}}}`)
-
-				// We need to extract the function name from the previous function_call
-				// For now, we'll use a placeholder or extract from context if available
-				functionName := "unknown" // This should ideally be matched with the corresponding function_call
-
-				// Find the corresponding function call name by matching call_id
-				// We need to look back through the input array to find the matching call
-				if inputArray := root.Get("input"); inputArray.Exists() && inputArray.IsArray() {
-					inputArray.ForEach(func(_, prevItem gjson.Result) bool {
-						if prevItem.Get("type").String() == "function_call" && prevItem.Get("call_id").String() == callID {
-							functionName = prevItem.Get("name").String()
-							return false // Stop iteration
-						}
-						return true
-					})
-				}
-				functionName = util.SanitizeFunctionName(functionName)
-
-				functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.name", functionName)
-				functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.id", callID)
-
-				// Set the raw JSON output directly (preserves string encoding)
-				if outputRaw != "" && outputRaw != "null" {
-					output := gjson.Parse(outputRaw)
-					if output.Type == gjson.JSON && json.Valid([]byte(output.Raw)) {
-						functionResponse, _ = sjson.SetRawBytes(functionResponse, "functionResponse.response.result", []byte(output.Raw))
-					} else {
-						functionResponse, _ = sjson.SetBytes(functionResponse, "functionResponse.response.result", outputRaw)
+					if len(part) > 0 {
+						currentParts = append(currentParts, part)
 					}
 				}
-				functionContent, _ = sjson.SetRawBytes(functionContent, "parts.-1", functionResponse)
-				out, _ = sjson.SetRawBytes(out, "contents.-1", functionContent)
+				flushMessage()
 
 			case "reasoning":
-				thoughtContent := []byte(`{"role":"model","parts":[]}`)
-				thought := []byte(`{"text":"","thoughtSignature":"","thought":true}`)
-				thought, _ = sjson.SetBytes(thought, "text", item.Get("summary.0.text").String())
-				thought, _ = sjson.SetBytes(thought, "thoughtSignature", openAIResponsesGeminiThoughtSignature(item.Get("encrypted_content").String()))
+				reasoningPresent = true
+				if summary := item.Get("summary"); summary.IsArray() {
+					for _, part := range summary.Array() {
+						reasoningText += part.Get("text").String()
+					}
+				}
+				if encrypted := strings.TrimSpace(item.Get("encrypted_content").String()); encrypted != "" {
+					reasoningSignature = openAIResponsesGeminiThoughtSignature(encrypted)
+				}
 
-				thoughtContent, _ = sjson.SetRawBytes(thoughtContent, "parts.-1", thought)
-				out, _ = sjson.SetRawBytes(out, "contents.-1", thoughtContent)
+			case "function_call", "custom_tool_call":
+				hasConversation = true
+				parts := make([][]byte, 0, 2)
+				callSignature := reasoningSignature
+				if reasoningPresent {
+					flushReasoning(&parts)
+				}
+				signature := geminiResponsesThoughtSignature
+				if rawSignature := strings.TrimSpace(item.Get("_cpa_reasoning_signature").String()); rawSignature != "" {
+					signature = sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+				} else if callSignature != "" {
+					signature = callSignature
+				}
+				parts = append(parts, buildResponsesFunctionCallPart(item, signature, forwardMap))
+				contents = append(contents, geminiContent("model", parts))
+				if callID := responsesCallID(item); callID != "" {
+					pendingCallIDs = append(pendingCallIDs, callID)
+				}
+
+			case "function_call_output", "custom_tool_call_output":
+				hasConversation = true
+				outputs := make([]gjson.Result, 0, len(pendingCallIDs))
+				for i < len(items) && isResponsesToolOutput(items[i]) {
+					outputs = append(outputs, items[i])
+					i++
+				}
+				i--
+				flushReasoning(&contents)
+				flushDeveloperParts()
+				ordered, remaining := orderResponsesToolOutputs(outputs, pendingCallIDs)
+				parts := make([][]byte, 0, len(ordered)+len(remaining))
+				for _, output := range ordered {
+					parts = append(parts, buildResponsesFunctionResponseParts(output, functionNamesByCallID)...)
+				}
+				for _, callID := range remaining {
+					parts = append(parts, buildSyntheticFunctionResponse(callID, functionNamesByCallID))
+				}
+				if len(parts) > 0 {
+					contents = append(contents, geminiContent("user", parts))
+				}
+				pendingCallIDs = pendingCallIDs[:0]
 			}
 		}
-	} else if input.Exists() && input.Type == gjson.String {
-		// Simple string input conversion to user message
-		userContent := []byte(`{"role":"user","parts":[{"text":""}]}`)
-		userContent, _ = sjson.SetBytes(userContent, "parts.0.text", input.String())
-		out, _ = sjson.SetRawBytes(out, "contents.-1", userContent)
 	}
-
-	// Convert tools to Gemini functionDeclarations format
-	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
-		geminiTools := []byte(`[{"functionDeclarations":[]}]`)
-
-		tools.ForEach(func(_, tool gjson.Result) bool {
-			if tool.Get("type").String() == "function" {
-				funcDecl := []byte(`{"name":"","description":"","parametersJsonSchema":{}}`)
-
-				if name := tool.Get("name"); name.Exists() {
-					funcDecl, _ = sjson.SetBytes(funcDecl, "name", util.SanitizeFunctionName(name.String()))
-				}
-				if desc := tool.Get("description"); desc.Exists() {
-					funcDecl, _ = sjson.SetBytes(funcDecl, "description", desc.String())
-				}
-				if params := tool.Get("parameters"); params.Exists() {
-					funcDecl, _ = sjson.SetRawBytes(funcDecl, "parametersJsonSchema", []byte(params.Raw))
-				}
-
-				geminiTools, _ = sjson.SetRawBytes(geminiTools, "0.functionDeclarations.-1", funcDecl)
-			}
-			return true
-		})
-
-		// Only add tools if there are function declarations
-		if funcDecls := gjson.GetBytes(geminiTools, "0.functionDeclarations"); funcDecls.Exists() && len(funcDecls.Array()) > 0 {
-			out, _ = sjson.SetRawBytes(out, "tools", geminiTools)
+	flushSyntheticToolOutputs()
+	flushDeveloperParts()
+	if reasoningPresent {
+		parts := make([][]byte, 0, 1)
+		flushReasoning(&parts)
+		contents = append(contents, geminiContent("model", parts))
+	}
+	contents = mergeAdjacentResponsesModelContents(contents)
+	if len(systemParts) > 0 {
+		systemInstruction := []byte(`{"parts":[]}`)
+		for _, part := range systemParts {
+			systemInstruction, _ = sjson.SetRawBytes(systemInstruction, "parts.-1", part)
 		}
+		out, _ = sjson.SetRawBytes(out, "systemInstruction", systemInstruction)
+	}
+	for _, content := range contents {
+		out, _ = sjson.SetRawBytes(out, "contents.-1", content)
 	}
 
-	// Handle generation config from OpenAI format
 	if maxOutputTokens := root.Get("max_output_tokens"); maxOutputTokens.Exists() {
-		genConfig := []byte(`{"maxOutputTokens":0}`)
-		genConfig, _ = sjson.SetBytes(genConfig, "maxOutputTokens", maxOutputTokens.Int())
-		out, _ = sjson.SetRawBytes(out, "generationConfig", genConfig)
+		out, _ = sjson.SetBytes(out, "generationConfig.maxOutputTokens", maxOutputTokens.Int())
 	}
-
-	// Handle temperature if present
 	if temperature := root.Get("temperature"); temperature.Exists() {
-		if !gjson.GetBytes(out, "generationConfig").Exists() {
-			out, _ = sjson.SetRawBytes(out, "generationConfig", []byte(`{}`))
-		}
 		out, _ = sjson.SetBytes(out, "generationConfig.temperature", temperature.Float())
 	}
-
-	// Handle top_p if present
 	if topP := root.Get("top_p"); topP.Exists() {
-		if !gjson.GetBytes(out, "generationConfig").Exists() {
-			out, _ = sjson.SetRawBytes(out, "generationConfig", []byte(`{}`))
-		}
 		out, _ = sjson.SetBytes(out, "generationConfig.topP", topP.Float())
 	}
-
-	// Handle stop sequences
-	if stopSequences := root.Get("stop_sequences"); stopSequences.Exists() && stopSequences.IsArray() {
-		if !gjson.GetBytes(out, "generationConfig").Exists() {
-			out, _ = sjson.SetRawBytes(out, "generationConfig", []byte(`{}`))
+	if stopSequences := root.Get("stop_sequences"); stopSequences.IsArray() {
+		sequences := make([]string, 0, len(stopSequences.Array()))
+		for _, sequence := range stopSequences.Array() {
+			sequences = append(sequences, sequence.String())
 		}
-		var sequences []string
-		stopSequences.ForEach(func(_, seq gjson.Result) bool {
-			sequences = append(sequences, seq.String())
-			return true
-		})
 		out, _ = sjson.SetBytes(out, "generationConfig.stopSequences", sequences)
 	}
+	out = applyResponsesTextFormat(out, root)
+	if effort := strings.ToLower(strings.TrimSpace(root.Get("reasoning.effort").String())); effort != "" {
+		if effort == "auto" {
+			out, _ = sjson.SetBytes(out, "generationConfig.thinkingConfig.thinkingBudget", -1)
+		} else {
+			out, _ = sjson.SetBytes(out, "generationConfig.thinkingConfig.thinkingLevel", effort)
+		}
+	}
 
-	// Apply thinking configuration: convert OpenAI Responses API reasoning.effort to Gemini thinkingConfig.
-	// Inline translation-only mapping; capability checks happen later in ApplyThinking.
-	re := root.Get("reasoning.effort")
-	if re.Exists() {
-		effort := strings.ToLower(strings.TrimSpace(re.String()))
-		if effort != "" {
-			thinkingPath := "generationConfig.thinkingConfig"
-			if effort == "auto" {
-				out, _ = sjson.SetBytes(out, thinkingPath+".thinkingBudget", -1)
-				out, _ = sjson.SetBytes(out, thinkingPath+".includeThoughts", true)
-			} else {
-				out, _ = sjson.SetBytes(out, thinkingPath+".thinkingLevel", effort)
-				out, _ = sjson.SetBytes(out, thinkingPath+".includeThoughts", effort != "none")
+	out = stripTrailingResponsesModelPrefill(out)
+	out = common.AttachDefaultSafetySettings(out, "safetySettings")
+	return out
+}
+
+func geminiTextPart(text string) []byte {
+	part := []byte(`{"text":""}`)
+	part, _ = sjson.SetBytes(part, "text", text)
+	return part
+}
+
+func geminiTextPartWithSignature(text, signature string) []byte {
+	part := geminiTextPart(text)
+	part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
+	return part
+}
+
+func geminiContent(role string, parts [][]byte) []byte {
+	content := []byte(`{"role":"","parts":[]}`)
+	content, _ = sjson.SetBytes(content, "role", role)
+	for _, part := range parts {
+		content, _ = sjson.SetRawBytes(content, "parts.-1", part)
+	}
+	return content
+}
+
+func mergeAdjacentResponsesModelContents(contents [][]byte) [][]byte {
+	merged := make([][]byte, 0, len(contents))
+	for _, content := range contents {
+		if len(merged) == 0 || gjson.GetBytes(content, "role").String() != "model" || gjson.GetBytes(merged[len(merged)-1], "role").String() != "model" {
+			merged = append(merged, content)
+			continue
+		}
+		parts := make([][]byte, 0)
+		for _, part := range gjson.GetBytes(merged[len(merged)-1], "parts").Array() {
+			parts = append(parts, []byte(part.Raw))
+		}
+		for _, part := range gjson.GetBytes(content, "parts").Array() {
+			parts = append(parts, []byte(part.Raw))
+		}
+		combined := geminiContent("model", parts)
+		merged[len(merged)-1] = combined
+	}
+	return merged
+}
+
+func responsesEffectiveRole(itemRole, contentType string) string {
+	role := "user"
+	switch strings.ToLower(strings.TrimSpace(itemRole)) {
+	case "assistant", "model":
+		role = "model"
+	}
+	if contentType == "output_text" {
+		role = "model"
+	}
+	return role
+}
+
+func responsesMessageParts(items []gjson.Result, index int, item gjson.Result) ([]gjson.Result, int) {
+	if content := item.Get("content"); content.IsArray() {
+		return content.Array(), 0
+	}
+	if !isResponsesContentPartType(item.Get("type").String()) {
+		return nil, 0
+	}
+	parts := []gjson.Result{item}
+	consumed := 0
+	for index+consumed+1 < len(items) {
+		next := items[index+consumed+1]
+		if next.Get("role").String() != "" || !isResponsesContentPartType(next.Get("type").String()) {
+			break
+		}
+		parts = append(parts, next)
+		consumed++
+	}
+	return parts, consumed
+}
+
+func responsesMessageIsUser(role string, parts []gjson.Result) bool {
+	if strings.EqualFold(role, "assistant") || strings.EqualFold(role, "model") {
+		return false
+	}
+	for _, part := range parts {
+		if part.Get("type").String() == "output_text" {
+			return false
+		}
+	}
+	return true
+}
+
+func responsesSystemTextParts(content gjson.Result) []string {
+	if content.Type == gjson.String {
+		if strings.TrimSpace(content.String()) == "" {
+			return nil
+		}
+		return []string{content.String()}
+	}
+	if !content.IsArray() {
+		return nil
+	}
+	texts := make([]string, 0, len(content.Array()))
+	for _, part := range content.Array() {
+		text := part.Get("text").String()
+		if text == "" && part.Type == gjson.String {
+			text = part.String()
+		}
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+func systemReminderText(text string) string {
+	return "<system-reminder>\n" + text + "\n</system-reminder>"
+}
+
+func normalizeResponsesToolSearchItems(input gjson.Result, forwardMap map[string]string) []gjson.Result {
+	if !input.IsArray() {
+		return nil
+	}
+	items := input.Array()
+	normalized := make([]gjson.Result, 0, len(items))
+	for _, item := range items {
+		switch item.Get("type").String() {
+		case util.ResponsesToolSearchCallType:
+			if util.IsResponsesClientToolSearchItem(item) {
+				call := []byte(`{"type":"function_call","name":"","call_id":"","arguments":"{}"}`)
+				call, _ = sjson.SetBytes(call, "name", util.MapResponsesClientToolSearchName(forwardMap))
+				call, _ = sjson.SetBytes(call, "call_id", responsesCallID(item))
+				arguments := item.Get("arguments")
+				if arguments.IsObject() || arguments.IsArray() {
+					call, _ = sjson.SetRawBytes(call, "arguments", []byte(arguments.Raw))
+				} else if arguments.Type == gjson.String {
+					call, _ = sjson.SetBytes(call, "arguments", arguments.String())
+				}
+				normalized = append(normalized, gjson.ParseBytes(call))
+			}
+		case util.ResponsesToolSearchOutputType:
+			if util.IsResponsesClientToolSearchItem(item) {
+				output := []byte(`{"type":"function_call_output","name":"","call_id":"","output":""}`)
+				output, _ = sjson.SetBytes(output, "name", util.MapResponsesClientToolSearchName(forwardMap))
+				output, _ = sjson.SetBytes(output, "call_id", responsesCallID(item))
+				summary := []byte(`{"status":"completed","tools":[]}`)
+				if status := strings.TrimSpace(item.Get("status").String()); status != "" {
+					summary, _ = sjson.SetBytes(summary, "status", status)
+				}
+				if errResult := item.Get("error"); errResult.Exists() && errResult.Type != gjson.Null {
+					summary, _ = sjson.SetRawBytes(summary, "error", []byte(errResult.Raw))
+				}
+				names := make([]string, 0)
+				for _, tool := range item.Get("tools").Array() {
+					if tool.Get("type").String() == "namespace" {
+						namespace := tool.Get("name").String()
+						for _, child := range tool.Get("tools").Array() {
+							childName := responsesRawToolName(child)
+							if childName != "" {
+								names = append(names, util.MapResponsesToolName(forwardMap, util.QualifyResponsesNamespaceToolName(namespace, childName)))
+							}
+						}
+						continue
+					}
+					if name := responsesRawToolName(tool); name != "" {
+						names = append(names, util.MapResponsesToolName(forwardMap, name))
+					}
+				}
+				if len(names) > 0 {
+					summary, _ = sjson.SetBytes(summary, "tools", names)
+				}
+				output, _ = sjson.SetBytes(output, "output", string(summary))
+				normalized = append(normalized, gjson.ParseBytes(output))
+			}
+		default:
+			normalized = append(normalized, item)
+		}
+	}
+	return normalized
+}
+
+func responsesRawToolName(tool gjson.Result) string {
+	if name := strings.TrimSpace(tool.Get("name").String()); name != "" {
+		return name
+	}
+	return strings.TrimSpace(tool.Get("function.name").String())
+}
+
+func responsesCallID(item gjson.Result) string {
+	for _, path := range []string{"call_id", "tool_call_id", "callId"} {
+		if callID := strings.TrimSpace(item.Get(path).String()); callID != "" {
+			return callID
+		}
+	}
+	id := strings.TrimSpace(item.Get("id").String())
+	if strings.HasPrefix(id, "fco_") {
+		return ""
+	}
+	return id
+}
+
+func isResponsesToolCall(item gjson.Result) bool {
+	itemType := item.Get("type").String()
+	return itemType == "function_call" || itemType == "custom_tool_call"
+}
+
+func isResponsesToolOutput(item gjson.Result) bool {
+	itemType := item.Get("type").String()
+	return itemType == "function_call_output" || itemType == "custom_tool_call_output"
+}
+
+func normalizeResponsesCallIDs(items []gjson.Result) []gjson.Result {
+	if len(items) == 0 {
+		return items
+	}
+	normalized := append([]gjson.Result(nil), items...)
+	pendingIDs := make([]string, 0)
+	pendingNames := make(map[string]string)
+	for i := 0; i < len(normalized); i++ {
+		item := normalized[i]
+		if isResponsesToolCall(item) {
+			if callID := responsesCallID(item); callID != "" {
+				pendingIDs = append(pendingIDs, callID)
+				pendingNames[callID] = responsesRawToolName(item)
+			}
+			continue
+		}
+		if !isResponsesToolOutput(item) || len(pendingIDs) == 0 {
+			continue
+		}
+		outputID := responsesCallID(item)
+		matched := ""
+		if outputID != "" {
+			for _, pendingID := range pendingIDs {
+				if pendingID == outputID {
+					matched = pendingID
+					break
+				}
+			}
+		}
+		if matched == "" && outputID == "" {
+			outputName := responsesRawToolName(item)
+			for _, pendingID := range pendingIDs {
+				if outputName == "" || pendingNames[pendingID] == "" || outputName == pendingNames[pendingID] {
+					matched = pendingID
+					break
+				}
+			}
+		}
+		if matched == "" {
+			continue
+		}
+		if outputID != matched {
+			raw := []byte(item.Raw)
+			raw, _ = sjson.SetBytes(raw, "call_id", matched)
+			normalized[i] = gjson.ParseBytes(raw)
+		}
+		for idx, pendingID := range pendingIDs {
+			if pendingID == matched {
+				pendingIDs = append(pendingIDs[:idx], pendingIDs[idx+1:]...)
+				break
 			}
 		}
 	}
+	return normalized
+}
 
-	result := out
-	result = common.AttachDefaultSafetySettings(result, "safetySettings")
-	return result
+func responsesHasMatchingOutput(items []gjson.Result, callID string) bool {
+	if callID == "" {
+		return false
+	}
+	for _, item := range items {
+		if isResponsesToolOutput(item) && responsesCallID(item) == callID {
+			return true
+		}
+	}
+	return false
+}
+
+func orderResponsesToolOutputs(outputs []gjson.Result, pendingCallIDs []string) ([]gjson.Result, []string) {
+	ordered := make([]gjson.Result, 0, len(outputs))
+	used := make([]bool, len(outputs))
+	remaining := make([]string, 0, len(pendingCallIDs))
+	for _, pendingID := range pendingCallIDs {
+		match := -1
+		for idx, output := range outputs {
+			if !used[idx] && responsesCallID(output) == pendingID {
+				match = idx
+				break
+			}
+		}
+		if match < 0 {
+			remaining = append(remaining, pendingID)
+			continue
+		}
+		used[match] = true
+		ordered = append(ordered, outputs[match])
+	}
+	for idx, output := range outputs {
+		if !used[idx] {
+			ordered = append(ordered, output)
+		}
+	}
+	return ordered, remaining
+}
+
+func responsesFunctionCallName(item gjson.Result, forwardMap map[string]string) string {
+	name := strings.TrimSpace(item.Get("name").String())
+	namespace := strings.TrimSpace(item.Get("namespace").String())
+	name = util.QualifyResponsesNamespaceToolName(namespace, name)
+	return util.MapResponsesToolName(forwardMap, name)
+}
+
+func buildResponsesFunctionCallPart(item gjson.Result, signature string, forwardMap map[string]string) []byte {
+	name := responsesFunctionCallName(item, forwardMap)
+	part := []byte(`{"functionCall":{"name":"","args":{}}}`)
+	part, _ = sjson.SetBytes(part, "functionCall.name", name)
+	if callID := responsesCallID(item); callID != "" {
+		part, _ = sjson.SetBytes(part, "functionCall.id", callID)
+	}
+	if signature != "" {
+		part, _ = sjson.SetBytes(part, "thoughtSignature", signature)
+	}
+
+	arguments := item.Get("arguments")
+	if item.Get("type").String() == "custom_tool_call" {
+		input := item.Get("input")
+		value := input.String()
+		if input.IsObject() || input.IsArray() {
+			value = input.Raw
+		}
+		customArgs, _ := sjson.SetBytes([]byte(`{}`), "input", value)
+		part, _ = sjson.SetRawBytes(part, "functionCall.args", customArgs)
+	} else if arguments.IsObject() {
+		part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(arguments.Raw))
+	} else if arguments.Type == gjson.String && strings.TrimSpace(arguments.String()) != "" {
+		parsed := gjson.Parse(arguments.String())
+		if parsed.IsObject() {
+			part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(parsed.Raw))
+		}
+	}
+	return part
+}
+
+func buildSyntheticFunctionResponse(callID string, functionNamesByCallID map[string]string) []byte {
+	name := functionNamesByCallID[callID]
+	if name == "" {
+		name = "unknown"
+	}
+	response := []byte(`{"functionResponse":{"name":"","response":{"result":"call interrupted, no output"}}}`)
+	response, _ = sjson.SetBytes(response, "functionResponse.name", name)
+	if callID != "" {
+		response, _ = sjson.SetBytes(response, "functionResponse.id", callID)
+	}
+	return response
+}
+
+func buildResponsesFunctionResponseParts(item gjson.Result, functionNamesByCallID map[string]string) [][]byte {
+	callID := responsesCallID(item)
+	name := functionNamesByCallID[callID]
+	if name == "" {
+		name = responsesRawToolName(item)
+	}
+	name = util.SanitizeFunctionName(name)
+	response := []byte(`{"functionResponse":{"name":"","response":{}}}`)
+	response, _ = sjson.SetBytes(response, "functionResponse.name", name)
+	if callID != "" {
+		response, _ = sjson.SetBytes(response, "functionResponse.id", callID)
+	}
+
+	output := item.Get("output")
+	if output.Type == gjson.String {
+		if output.String() != "" && output.String() != "null" {
+			response, _ = sjson.SetBytes(response, "functionResponse.response.result", output.String())
+		}
+		return [][]byte{response}
+	}
+
+	result, mediaParts := parseResponsesToolOutput(output)
+	if result != "" {
+		if gjson.Valid(result) {
+			response, _ = sjson.SetRawBytes(response, "functionResponse.response.result", []byte(result))
+		} else {
+			response, _ = sjson.SetBytes(response, "functionResponse.response.result", result)
+		}
+	}
+	for _, media := range mediaParts {
+		mediaResult := gjson.ParseBytes(media)
+		if inline := mediaResult.Get("inline_data"); inline.Exists() {
+			part := []byte(`{"inlineData":{"mimeType":"","data":""}}`)
+			part, _ = sjson.SetBytes(part, "inlineData.mimeType", inline.Get("mime_type").String())
+			part, _ = sjson.SetBytes(part, "inlineData.data", inline.Get("data").String())
+			response, _ = sjson.SetRawBytes(response, "functionResponse.parts.-1", part)
+		} else if fileData := mediaResult.Get("file_data"); fileData.Exists() {
+			part := []byte(`{"fileData":{"mimeType":"","fileUri":""}}`)
+			part, _ = sjson.SetBytes(part, "fileData.mimeType", fileData.Get("mime_type").String())
+			part, _ = sjson.SetBytes(part, "fileData.fileUri", fileData.Get("file_uri").String())
+			response, _ = sjson.SetRawBytes(response, "functionResponse.parts.-1", part)
+		}
+	}
+	return [][]byte{response}
+}
+
+func parseResponsesToolOutput(output gjson.Result) (string, [][]byte) {
+	if !output.Exists() {
+		return "", nil
+	}
+	if output.IsObject() {
+		if part, ok := openAIResponsesPartFromBlock(output); ok {
+			return "", [][]byte{part}
+		}
+		return output.Raw, nil
+	}
+	if !output.IsArray() {
+		return output.String(), nil
+	}
+	texts := make([]string, 0)
+	rawItems := make([]string, 0)
+	mediaParts := make([][]byte, 0)
+	for _, block := range output.Array() {
+		if part, ok := openAIResponsesPartFromBlock(block); ok {
+			mediaParts = append(mediaParts, part)
+			continue
+		}
+		switch block.Get("type").String() {
+		case "input_text", "output_text", "text":
+			texts = append(texts, block.Get("text").String())
+		default:
+			if block.Type == gjson.String {
+				texts = append(texts, block.String())
+			} else {
+				rawItems = append(rawItems, block.Raw)
+			}
+		}
+	}
+	if len(rawItems) > 0 {
+		return joinRawJSONArray(rawItems), mediaParts
+	}
+	return strings.Join(texts, "\n"), mediaParts
+}
+
+func joinRawJSONArray(items []string) string {
+	var builder strings.Builder
+	builder.WriteByte('[')
+	for idx, item := range items {
+		if idx > 0 {
+			builder.WriteByte(',')
+		}
+		builder.WriteString(item)
+	}
+	builder.WriteByte(']')
+	return builder.String()
+}
+
+func applyResponsesTextFormat(out []byte, root gjson.Result) []byte {
+	format := root.Get("text.format")
+	if !format.Exists() {
+		return out
+	}
+	switch strings.ToLower(strings.TrimSpace(format.Get("type").String())) {
+	case "json_object":
+		out, _ = sjson.SetBytes(out, "generationConfig.responseMimeType", "application/json")
+	case "json_schema":
+		out, _ = sjson.SetBytes(out, "generationConfig.responseMimeType", "application/json")
+		schema := format.Get("schema")
+		if !schema.Exists() {
+			schema = format.Get("json_schema.schema")
+		}
+		if schema.Exists() {
+			out, _ = sjson.SetRawBytes(out, "generationConfig.responseJsonSchema", []byte(schema.Raw))
+		}
+	}
+	return out
+}
+
+func stripTrailingResponsesModelPrefill(payload []byte) []byte {
+	contents := gjson.GetBytes(payload, "contents")
+	if !contents.IsArray() || len(contents.Array()) == 0 {
+		return payload
+	}
+	items := contents.Array()
+	last := items[len(items)-1]
+	if last.Get("role").String() != "model" {
+		return payload
+	}
+	for _, part := range last.Get("parts").Array() {
+		if part.Get("thought").Bool() || part.Get("functionCall").Exists() || strings.TrimSpace(part.Get("thoughtSignature").String()) != "" {
+			return payload
+		}
+	}
+	updated := []byte(`[]`)
+	for _, item := range items[:len(items)-1] {
+		updated, _ = sjson.SetRawBytes(updated, "-1", []byte(item.Raw))
+	}
+	payload, _ = sjson.SetRawBytes(payload, "contents", updated)
+	return payload
 }
 
 func openAIResponsesGeminiThoughtSignature(rawSignature string) string {
 	return sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiModelPart)
+}
+
+func isResponsesWebSearchToolType(toolType string) bool {
+	switch toolType {
+	case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+		return true
+	default:
+		return false
+	}
+}
+
+// HasResponsesWebSearchTool reports whether the request declares native web search.
+func HasResponsesWebSearchTool(root gjson.Result) bool {
+	for _, tool := range root.Get("tools").Array() {
+		if isResponsesWebSearchToolType(tool.Get("type").String()) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsResponsesWebSearchToolChoice reports whether tool_choice permits web search.
+func AllowsResponsesWebSearchToolChoice(root gjson.Result) bool {
+	choice := root.Get("tool_choice")
+	if !choice.Exists() {
+		return true
+	}
+	if choice.Type == gjson.String {
+		switch choice.String() {
+		case "", "auto", "required":
+			return true
+		default:
+			return false
+		}
+	}
+	if !choice.IsObject() {
+		return false
+	}
+	switch choice.Get("type").String() {
+	case "", "auto", "required", "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+		return true
+	case "allowed_tools":
+		for _, tool := range choice.Get("tools").Array() {
+			if isResponsesWebSearchToolType(tool.Get("type").String()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExtractResponsesWebSearchAllowedDomains returns domain filters from the first
+// web_search declaration.
+func ExtractResponsesWebSearchAllowedDomains(root gjson.Result) []string {
+	for _, tool := range root.Get("tools").Array() {
+		if !isResponsesWebSearchToolType(tool.Get("type").String()) {
+			continue
+		}
+		domains := tool.Get("filters.allowed_domains")
+		if !domains.IsArray() {
+			domains = tool.Get("allowed_domains")
+		}
+		out := make([]string, 0, len(domains.Array()))
+		for _, domain := range domains.Array() {
+			if value := strings.TrimSpace(domain.String()); value != "" {
+				out = append(out, value)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// ModelSupportsWebSearch applies static and dynamic registry capability gates,
+// with an explicit false taking precedence over dynamic discovery.
+func ModelSupportsWebSearch(modelID string) bool {
+	info := registry.LookupModelInfo(modelID)
+	infoAG := registry.LookupModelInfo(modelID, "antigravity")
+	if registry.AntigravityWebSearchModelFor(modelID) != "" {
+		return true
+	}
+	return (info != nil && info.SupportsWebSearch) || (infoAG != nil && infoAG.SupportsWebSearch)
 }

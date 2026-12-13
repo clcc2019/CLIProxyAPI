@@ -56,7 +56,7 @@ func TestRemoteCompactionV2RequestFeaturesOverrideConfigDefault(t *testing.T) {
 	if got := codexRemoteCompactionV2Enabled(nil, cfg, http.Header{"X-Codex-Beta-Features": []string{"other"}}); got {
 		t.Fatal("explicit request beta features should override the configured remote_compaction_v2 default")
 	}
-	if got := codexRemoteCompactionV2Enabled(nil, cfg, nil); !got {
+	if got := codexRemoteCompactionV2Enabled(&cliproxyauth.Auth{Provider: "codex"}, cfg, nil); !got {
 		t.Fatal("configured remote_compaction_v2 should apply when the request has no beta feature header")
 	}
 	auth := &cliproxyauth.Auth{
@@ -71,62 +71,6 @@ func TestRemoteCompactionV2RequestFeaturesOverrideConfigDefault(t *testing.T) {
 	auth.Attributes["header:X-Codex-Beta-Features"] = "remote_compaction_v2"
 	if got := codexRemoteCompactionV2Enabled(auth, &config.Config{}, nil); !got {
 		t.Fatal("persisted remote_compaction_v2 should enable compaction trigger preservation")
-	}
-}
-
-func TestRemoteCompactionV2FromWebsocketOptionsIsPersisted(t *testing.T) {
-	codexResetClientProfilesForTest()
-	t.Cleanup(codexResetClientProfilesForTest)
-
-	auth := &cliproxyauth.Auth{
-		ID:         "websocket-request-feature",
-		Provider:   "codex",
-		Metadata:   map[string]any{"type": "codex", "access_token": "token"},
-		Attributes: map[string]string{"auth_kind": "oauth"},
-	}
-	var published *cliproxyauth.Auth
-	ctx := contextWithGinHeaders(map[string]string{
-		"User-Agent": "codex_vscode/1.2.3",
-		"Originator": "codex_vscode",
-		"Version":    "1.2.3",
-	})
-	ctx = cliproxyauth.WithAuthUpdateCallback(ctx, func(_ context.Context, updated *cliproxyauth.Auth) {
-		published = updated.Clone()
-	})
-	body := []byte(`{"model":"gpt-5.4","input":[{"type":"compaction_trigger","reason":"token_limit"}]}`)
-	prepared, err := NewCodexWebsocketsExecutor(&config.Config{}).prepareCodexWebsocketRequest(
-		ctx,
-		auth,
-		cliproxyexecutor.Request{Model: "gpt-5.4", Payload: body},
-		cliproxyexecutor.Options{
-			SourceFormat: sdktranslator.FromString("openai-response"),
-			Headers:      http.Header{"X-Codex-Beta-Features": []string{"remote_compaction_v2"}},
-		},
-		body,
-		"token",
-		"https://chatgpt.com/backend-api/codex/responses",
-	)
-	if err != nil {
-		t.Fatalf("prepareCodexWebsocketRequest() error = %v", err)
-	}
-	defer prepared.unlockSession()
-
-	if got := prepared.wsHeaders.Get("X-Codex-Beta-Features"); got != "remote_compaction_v2" {
-		t.Fatalf("websocket beta features = %q, want request-scoped remote_compaction_v2", got)
-	}
-	if got := gjson.GetBytes(prepared.body, "input.0.type").String(); got != "compaction_trigger" {
-		t.Fatalf("compaction trigger type = %q, want preserved", got)
-	}
-	if published == nil {
-		t.Fatal("expected profile update")
-	}
-	if got := published.Attributes["header:X-Codex-Beta-Features"]; got != "remote_compaction_v2" {
-		t.Fatalf("published beta features = %q, want remote_compaction_v2", got)
-	}
-	if headers, ok := published.Metadata["headers"].(map[string]any); ok {
-		if got := headers["X-Codex-Beta-Features"]; got != "remote_compaction_v2" {
-			t.Fatalf("published metadata beta features = %#v, want remote_compaction_v2", got)
-		}
 	}
 }
 
@@ -147,7 +91,7 @@ func codexLunaHeaderOverrideAuthForTest() *cliproxyauth.Auth {
 	}
 }
 
-func TestPrepareCodexHTTPCallAppliesLunaModelHeaderOverrides(t *testing.T) {
+func TestPrepareCodexHTTPCallIgnoresLunaModelIdentityOverrides(t *testing.T) {
 	executor := NewCodexExecutor(&config.Config{})
 	body := []byte(`{"model":"gpt-5.6-luna","input":[]}`)
 	req := cliproxyexecutor.Request{Model: "gpt-5.6-luna", Payload: body}
@@ -166,15 +110,15 @@ func TestPrepareCodexHTTPCallAppliesLunaModelHeaderOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareCodexHTTPCall() error = %v", err)
 	}
-	if got := call.prepared.httpReq.Header.Get("User-Agent"); got != codexLunaUserAgentForTest {
-		t.Fatalf("User-Agent = %q, want %q", got, codexLunaUserAgentForTest)
+	if got := call.prepared.httpReq.Header.Get("User-Agent"); got != "client-user-agent/1.0" {
+		t.Fatalf("User-Agent = %q, want %q", got, "client-user-agent/1.0")
 	}
-	if got := call.prepared.httpReq.Header.Get("Originator"); got != codexLunaOriginatorForTest {
-		t.Fatalf("Originator = %q, want %q", got, codexLunaOriginatorForTest)
+	if got := call.prepared.httpReq.Header.Get("Originator"); got != "client-originator" {
+		t.Fatalf("Originator = %q, want %q", got, "client-originator")
 	}
 }
 
-func TestPrepareCodexWebsocketRequestAppliesLunaModelHeaderOverrides(t *testing.T) {
+func TestPrepareCodexWebsocketRequestIgnoresLunaModelIdentityOverrides(t *testing.T) {
 	executor := NewCodexWebsocketsExecutor(&config.Config{})
 	body := []byte(`{"model":"gpt-5.6-luna","input":[]}`)
 	req := cliproxyexecutor.Request{Model: "gpt-5.6-luna", Payload: body}
@@ -193,10 +137,10 @@ func TestPrepareCodexWebsocketRequestAppliesLunaModelHeaderOverrides(t *testing.
 	}
 	defer prepared.unlockSession()
 
-	if got := prepared.wsHeaders.Get("User-Agent"); got != codexLunaUserAgentForTest {
-		t.Fatalf("User-Agent = %q, want %q", got, codexLunaUserAgentForTest)
+	if got := prepared.wsHeaders.Get("User-Agent"); got != "client-user-agent/1.0" {
+		t.Fatalf("User-Agent = %q, want %q", got, "client-user-agent/1.0")
 	}
-	if got := prepared.wsHeaders.Get("Originator"); got != codexLunaOriginatorForTest {
-		t.Fatalf("Originator = %q, want %q", got, codexLunaOriginatorForTest)
+	if got := prepared.wsHeaders.Get("Originator"); got != "client-originator" {
+		t.Fatalf("Originator = %q, want %q", got, "client-originator")
 	}
 }

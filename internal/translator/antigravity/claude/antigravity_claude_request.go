@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/cache"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -421,6 +422,33 @@ func ConvertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 						partJSON := []byte(`{}`)
 						partJSON, _ = sjson.SetBytes(partJSON, "text", prompt)
 						clientContentJSON, _ = sjson.SetRawBytes(clientContentJSON, "parts.-1", partJSON)
+					} else if contentTypeResult.Type == gjson.String && (contentTypeResult.String() == "document" || contentTypeResult.String() == "container_upload") {
+						emitText := func(text string) {
+							partJSON := []byte(`{}`)
+							partJSON, _ = sjson.SetBytes(partJSON, "text", text)
+							clientContentJSON, _ = sjson.SetRawBytes(clientContentJSON, "parts.-1", partJSON)
+						}
+						if contentTypeResult.String() == "document" {
+							if text, ok := translatorcommon.ClaudeDocumentTextBlock(contentResult); ok {
+								emitText(text)
+								continue
+							}
+							if translatorcommon.ExpandClaudeContentDocument(
+								contentResult,
+								emitText,
+								func(image gjson.Result) ([]byte, bool) {
+									part := antigravityClaudeInlineMediaPart(image)
+									return part, part != nil
+								},
+								func(part []byte) { clientContentJSON, _ = sjson.SetRawBytes(clientContentJSON, "parts.-1", part) },
+								nil,
+							) {
+								continue
+							}
+						}
+						if part := antigravityClaudeInlineMediaPart(contentResult); part != nil {
+							clientContentJSON, _ = sjson.SetRawBytes(clientContentJSON, "parts.-1", part)
+						}
 					} else if contentTypeResult.Type == gjson.String && contentTypeResult.String() == "tool_use" {
 						// NOTE: Do NOT inject dummy thinking blocks here.
 						// Antigravity API validates signatures, so dummy values are rejected.
@@ -496,7 +524,7 @@ func ConvertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 								filteredJSON := []byte(`[]`)
 								imagePartsJSON := []byte(`[]`)
 								for _, fr := range frResults {
-									if fr.Get("type").String() == "image" && fr.Get("source.type").String() == "base64" {
+									if antigravityClaudeInlineMedia(fr) {
 										inlineDataJSON := []byte(`{}`)
 										if mimeType := fr.Get("source.media_type").String(); mimeType != "" {
 											inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "mimeType", mimeType)
@@ -532,7 +560,7 @@ func ConvertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 								}
 
 							} else if functionResponseResult.IsObject() {
-								if functionResponseResult.Get("type").String() == "image" && functionResponseResult.Get("source.type").String() == "base64" {
+								if antigravityClaudeInlineMedia(functionResponseResult) {
 									inlineDataJSON := []byte(`{}`)
 									if mimeType := functionResponseResult.Get("source.media_type").String(); mimeType != "" {
 										inlineDataJSON, _ = sjson.SetBytes(inlineDataJSON, "mimeType", mimeType)
@@ -789,4 +817,31 @@ func ConvertClaudeRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	out = common.AttachDefaultSafetySettings(out, "request.safetySettings")
 
 	return out
+}
+
+func antigravityClaudeInlineMedia(block gjson.Result) bool {
+	return antigravityClaudeInlineMediaPart(block) != nil
+}
+
+func antigravityClaudeInlineMediaPart(block gjson.Result) []byte {
+	blockType := block.Get("type").String()
+	if blockType != "image" && blockType != "document" {
+		return nil
+	}
+	if block.Get("source.type").String() != "base64" || block.Get("source.data").String() == "" {
+		return nil
+	}
+	mimeType := block.Get("source.media_type").String()
+	if mimeType == "" {
+		mimeType = block.Get("source.mime_type").String()
+	}
+	if blockType != "image" && mimeType == "" {
+		return nil
+	}
+	inlineData := []byte(`{}`)
+	inlineData, _ = sjson.SetBytes(inlineData, "mimeType", mimeType)
+	inlineData, _ = sjson.SetBytes(inlineData, "data", block.Get("source.data").String())
+	part := []byte(`{}`)
+	part, _ = sjson.SetRawBytes(part, "inlineData", inlineData)
+	return part
 }

@@ -192,6 +192,30 @@ func StreamingKeepAliveInterval(cfg *config.SDKConfig) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// StreamingSendKeepAliveBeforeFT reports whether SSE heartbeats may be emitted
+// while the upstream stream is bootstrapping, before its first data token.
+func StreamingSendKeepAliveBeforeFT(cfg *config.SDKConfig) bool {
+	return cfg != nil && cfg.Streaming.SendKeepAliveBeforeFT && StreamingKeepAliveInterval(cfg) > 0
+}
+
+// NewStreamingKeepAliveTicker returns a ticker channel and stop function.
+func NewStreamingKeepAliveTicker(interval time.Duration) (<-chan time.Time, func()) {
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(interval)
+	return ticker.C, ticker.Stop
+}
+
+// NewPreFirstTokenKeepAliveTicker returns a ticker only when pre-first-token
+// keep-alives are enabled and the configured interval is positive.
+func NewPreFirstTokenKeepAliveTicker(cfg *config.SDKConfig) (<-chan time.Time, func()) {
+	if !StreamingSendKeepAliveBeforeFT(cfg) {
+		return nil, func() {}
+	}
+	return NewStreamingKeepAliveTicker(StreamingKeepAliveInterval(cfg))
+}
+
 // NonStreamingKeepAliveInterval returns the keep-alive interval for non-streaming responses.
 // Returning 0 disables keep-alives (default when unset).
 func NonStreamingKeepAliveInterval(cfg *config.SDKConfig) time.Duration {
@@ -742,7 +766,13 @@ func apiResponseText(value any) string {
 // ExecuteWithAuthManager executes a non-streaming request via the core auth manager.
 // This path is the only supported execution route.
 func (h *BaseAPIHandler) ExecuteWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string) ([]byte, http.Header, *interfaces.ErrorMessage) {
-	return h.executeWithAuthManager(ctx, handlerType, modelName, rawJSON, alt, false)
+	return h.executeWithAuthManagerMode(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{})
+}
+
+// ExecuteWithAuthManagerForProvider executes a non-streaming request while
+// constraining auth selection to one provider.
+func (h *BaseAPIHandler) ExecuteWithAuthManagerForProvider(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt, provider string) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	return h.executeWithAuthManagerMode(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{forcedProvider: provider})
 }
 
 // ExecuteImageWithAuthManager executes an OpenAI-compatible image endpoint request.
@@ -751,7 +781,11 @@ func (h *BaseAPIHandler) ExecuteImageWithAuthManager(ctx context.Context, handle
 }
 
 func (h *BaseAPIHandler) executeWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, allowImageModel bool) ([]byte, http.Header, *interfaces.ErrorMessage) {
-	prepared, errMsg := h.prepareExecutionRequest(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{allowImageModel: allowImageModel})
+	return h.executeWithAuthManagerMode(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{allowImageModel: allowImageModel})
+}
+
+func (h *BaseAPIHandler) executeWithAuthManagerMode(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, mode executionRequestMode) ([]byte, http.Header, *interfaces.ErrorMessage) {
+	prepared, errMsg := h.prepareExecutionRequest(ctx, handlerType, modelName, rawJSON, alt, mode)
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}
@@ -800,11 +834,24 @@ func (h *BaseAPIHandler) ExecuteStreamResultWithAuthManager(ctx context.Context,
 	return h.executeStreamResultWithAuthManager(ctx, handlerType, modelName, rawJSON, alt, false)
 }
 
+// ExecuteStreamResultWithAuthManagerForProvider is the provider-constrained
+// counterpart of ExecuteStreamResultWithAuthManager.
+func (h *BaseAPIHandler) ExecuteStreamResultWithAuthManagerForProvider(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt, provider string) (*coreexecutor.StreamResult, *interfaces.ErrorMessage) {
+	return h.executeStreamResultWithAuthManagerMode(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{
+		stream:         true,
+		forcedProvider: provider,
+	})
+}
+
 func (h *BaseAPIHandler) executeStreamResultWithAuthManager(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, allowImageModel bool) (*coreexecutor.StreamResult, *interfaces.ErrorMessage) {
-	prepared, errMsg := h.prepareExecutionRequest(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{
+	return h.executeStreamResultWithAuthManagerMode(ctx, handlerType, modelName, rawJSON, alt, executionRequestMode{
 		stream:          true,
 		allowImageModel: allowImageModel,
 	})
+}
+
+func (h *BaseAPIHandler) executeStreamResultWithAuthManagerMode(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, mode executionRequestMode) (*coreexecutor.StreamResult, *interfaces.ErrorMessage) {
+	prepared, errMsg := h.prepareExecutionRequest(ctx, handlerType, modelName, rawJSON, alt, mode)
 	if errMsg != nil {
 		return nil, errMsg
 	}

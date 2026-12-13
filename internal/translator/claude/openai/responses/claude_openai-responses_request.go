@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v7/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v7/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -170,6 +172,8 @@ func ConvertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
 
 	// input array processing
 	var pendingReasoningParts []string
+	emittedToolSearchCalls := make(map[string]struct{})
+	emittedToolSearchResults := make(map[string]struct{})
 	flushPendingReasoning := func() {
 		if len(pendingReasoningParts) == 0 {
 			return
@@ -374,6 +378,46 @@ func ConvertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
 				usr := []byte(`{"role":"user","content":[]}`)
 				usr, _ = sjson.SetRawBytes(usr, "content.-1", toolResult)
 				out, _ = sjson.SetRawBytes(out, "messages.-1", usr)
+
+			case "tool_search_call":
+				toolUse, rawCallID := convertResponsesToolSearchCallToClaude(item, responsesToolSearchType)
+				if toolUse == nil {
+					return true
+				}
+				flushPendingReasoning()
+				emittedToolSearchCalls[rawCallID] = struct{}{}
+				asst := []byte(`{"role":"assistant","content":[]}`)
+				asst, _ = sjson.SetRawBytes(asst, "content.-1", toolUse)
+				out, _ = sjson.SetRawBytes(out, "messages.-1", asst)
+
+			case "tool_search_output":
+				flushPendingReasoning()
+				rawID := strings.TrimSpace(item.Get("call_id").String())
+				if rawID != "" {
+					if _, duplicate := emittedToolSearchResults[rawID]; duplicate {
+						return true
+					}
+					emittedToolSearchResults[rawID] = struct{}{}
+				}
+				summary := responsesToolSearchOutputText(item)
+				if rawID == "" {
+					usr := []byte(`{"role":"user","content":""}`)
+					usr, _ = sjson.SetBytes(usr, "content", summary)
+					out, _ = sjson.SetRawBytes(out, "messages.-1", usr)
+					return true
+				}
+				if _, paired := emittedToolSearchCalls[rawID]; !paired {
+					usr := []byte(`{"role":"user","content":""}`)
+					usr, _ = sjson.SetBytes(usr, "content", summary)
+					out, _ = sjson.SetRawBytes(out, "messages.-1", usr)
+					return true
+				}
+				toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
+				toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", util.SanitizeClaudeToolID(rawID))
+				toolResult, _ = sjson.SetBytes(toolResult, "content", summary)
+				usr := []byte(`{"role":"user","content":[]}`)
+				usr, _ = sjson.SetRawBytes(usr, "content.-1", toolResult)
+				out, _ = sjson.SetRawBytes(out, "messages.-1", usr)
 			}
 			return true
 		})
@@ -386,17 +430,39 @@ func ConvertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
 	// tools mapping: parameters -> input_schema
 	if tools := root.Get("tools"); tools.Exists() && tools.IsArray() {
 		toolsJSON := []byte("[]")
-		tools.ForEach(func(_, tool gjson.Result) bool {
+		appendTool := func(tool gjson.Result) {
 			convertedTools := convertResponsesToolToClaudeTools(tool, toolNameMap)
 			for _, tJSON := range convertedTools {
 				toolName := gjson.GetBytes(tJSON, "name").String()
 				if toolName != "" {
+					if _, duplicate := includedToolNames[toolName]; duplicate {
+						continue
+					}
 					includedToolNames[toolName] = struct{}{}
 				}
 				toolsJSON, _ = sjson.SetRawBytes(toolsJSON, "-1", tJSON)
 			}
+		}
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			appendTool(tool)
 			return true
 		})
+		// Client-executed tool_search returns discovered tools in history. Claude
+		// needs those definitions declared in tools[] before it can call them.
+		if input := root.Get("input"); input.IsArray() {
+			input.ForEach(func(_, item gjson.Result) bool {
+				if item.Get("type").String() != "tool_search_output" {
+					return true
+				}
+				if discovered := item.Get("tools"); discovered.IsArray() {
+					discovered.ForEach(func(_, tool gjson.Result) bool {
+						appendTool(tool)
+						return true
+					})
+				}
+				return true
+			})
+		}
 		if parsedTools := gjson.ParseBytes(toolsJSON); parsedTools.IsArray() && len(parsedTools.Array()) > 0 {
 			out, _ = sjson.SetRawBytes(out, "tools", toolsJSON)
 		}
@@ -558,30 +624,105 @@ func convertResponsesContentPartToClaude(part gjson.Result) []byte {
 		contentPart, _ = sjson.SetBytes(contentPart, "source.url", url)
 		return contentPart
 	case "input_file":
-		fileData := part.Get("file_data").String()
-		if fileData == "" {
-			return nil
-		}
-		mediaType := "application/octet-stream"
-		data := fileData
-		if strings.HasPrefix(fileData, "data:") {
-			mediaAndData := strings.SplitN(strings.TrimPrefix(fileData, "data:"), ";base64,", 2)
-			if len(mediaAndData) == 2 {
-				if mediaAndData[0] != "" {
-					mediaType = mediaAndData[0]
-				}
-				data = mediaAndData[1]
-			}
-		}
-		if data == "" {
-			return nil
-		}
-		contentPart := []byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`)
-		contentPart, _ = sjson.SetBytes(contentPart, "source.media_type", mediaType)
-		contentPart, _ = sjson.SetBytes(contentPart, "source.data", data)
-		return contentPart
+		return convertResponsesInputFileToClaude(part)
 	}
 	return nil
+}
+
+func convertResponsesInputFileToClaude(part gjson.Result) []byte {
+	filename := strings.TrimSpace(part.Get("filename").String())
+	if filename == "" {
+		filename = strings.TrimSpace(part.Get("file.filename").String())
+	}
+	fileData := strings.TrimSpace(part.Get("file_data").String())
+	if fileData == "" {
+		fileData = strings.TrimSpace(part.Get("file.file_data").String())
+	}
+	fileURL := strings.TrimSpace(part.Get("file_url").String())
+	if fileURL == "" {
+		fileURL = strings.TrimSpace(part.Get("file.file_url").String())
+	}
+	if strings.HasPrefix(strings.ToLower(fileURL), "data:") {
+		fileData = fileURL
+		fileURL = ""
+	}
+	if fileURL != "" {
+		contentPart := []byte(`{"type":"document","source":{"type":"url","url":""}}`)
+		contentPart, _ = sjson.SetBytes(contentPart, "source.url", fileURL)
+		if filename != "" {
+			contentPart, _ = sjson.SetBytes(contentPart, "filename", filename)
+		}
+		return contentPart
+	}
+	if fileData == "" {
+		return nil
+	}
+
+	mediaType := ""
+	data := fileData
+	if strings.HasPrefix(strings.ToLower(fileData), "data:") {
+		metadata, payload, found := strings.Cut(fileData[5:], ",")
+		if !found || strings.TrimSpace(payload) == "" || !strings.Contains(strings.ToLower(metadata), ";base64") {
+			return nil
+		}
+		mediaType = strings.TrimSpace(strings.SplitN(metadata, ";", 2)[0])
+		data = strings.TrimSpace(payload)
+	}
+	if isGenericClaudeInputFileMIME(mediaType) {
+		mediaType = inferClaudeInputFileMIME(part, filename, data)
+	}
+	if mediaType == "" || data == "" {
+		return nil
+	}
+	contentPart := []byte(`{"type":"document","source":{"type":"base64","media_type":"","data":""}}`)
+	contentPart, _ = sjson.SetBytes(contentPart, "source.media_type", mediaType)
+	contentPart, _ = sjson.SetBytes(contentPart, "source.data", data)
+	if filename != "" {
+		contentPart, _ = sjson.SetBytes(contentPart, "filename", filename)
+	}
+	return contentPart
+}
+
+func isGenericClaudeInputFileMIME(mimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "", "application/octet-stream", "binary/octet-stream":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferClaudeInputFileMIME(part gjson.Result, filename, data string) string {
+	for _, candidate := range []string{
+		part.Get("mime_type").String(),
+		part.Get("file.mime_type").String(),
+		part.Get("format").String(),
+		part.Get("file.format").String(),
+	} {
+		candidate = strings.TrimSpace(candidate)
+		if isGenericClaudeInputFileMIME(candidate) {
+			continue
+		}
+		if strings.Contains(candidate, "/") {
+			return candidate
+		}
+		switch strings.ToLower(strings.TrimPrefix(candidate, ".")) {
+		case "pdf":
+			return "application/pdf"
+		case "txt", "text":
+			return "text/plain"
+		}
+	}
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".pdf":
+		return "application/pdf"
+	case ".txt":
+		return "text/plain"
+	}
+	if strings.HasPrefix(data, "JVBERi0") {
+		return "application/pdf"
+	}
+	return ""
 }
 
 func convertResponsesToolToClaudeTools(tool gjson.Result, toolNameMap map[string]string) [][]byte {
@@ -595,6 +736,13 @@ func convertResponsesToolToClaudeTools(tool gjson.Result, toolNameMap map[string
 		return convertResponsesNamespaceToolToClaude(tool, toolNameMap)
 	case "web_search":
 		if tJSON, ok := convertResponsesWebSearchToolToClaude(tool); ok {
+			if name := gjson.GetBytes(tJSON, "name").String(); name != "" {
+				toolNameMap[name] = name
+			}
+			return [][]byte{tJSON}
+		}
+	case responsesToolSearchType:
+		if tJSON, ok := convertResponsesToolSearchToolToClaude(tool, ""); ok {
 			if name := gjson.GetBytes(tJSON, "name").String(); name != "" {
 				toolNameMap[name] = name
 			}

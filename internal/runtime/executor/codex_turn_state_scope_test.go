@@ -68,11 +68,11 @@ func TestCodexExecutorDoesNotReplayTurnScopedHeadersAcrossRequests(t *testing.T)
 	if seenTurnState[1] != "" {
 		t.Fatalf("second request turn state = %q, want empty for a new request", seenTurnState[1])
 	}
-	if seenTurnMetadata[0] == "" {
-		t.Fatal("first request should carry generated turn metadata")
+	if seenTurnMetadata[0] != "" {
+		t.Fatal("first request must not synthesize turn metadata")
 	}
-	if seenTurnMetadata[1] == "" {
-		t.Fatal("second request should carry generated turn metadata")
+	if seenTurnMetadata[1] != "" {
+		t.Fatal("second request must not synthesize turn metadata")
 	}
 	if seenTurnMetadata[1] == `{"turn_id":"upstream-turn-1","thread_source":"user","sandbox":"none"}` {
 		t.Fatalf("second request should not replay upstream turn metadata: %q", seenTurnMetadata[1])

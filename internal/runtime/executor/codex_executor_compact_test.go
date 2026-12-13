@@ -134,10 +134,6 @@ func TestCodexExecutorCompactUsesCompactOnlyBodyFields(t *testing.T) {
 	if got := gjson.GetBytes(gotBody, "previous_response_id"); got.Exists() {
 		t.Fatalf("previous_response_id should not be sent to responses/compact: %s", gotBody)
 	}
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "request_kind", codexCompactionRequestKind)
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "window_id", gotHeaders.Get(codexHeaderWindowID))
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "compaction.implementation", codexDefaultCompactionImplementation)
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "compaction.strategy", codexDefaultCompactionStrategy)
 	if got := gotHeaders.Get(codexHeaderTurnState); got != "" {
 		t.Fatalf("%s should not be sent by default to responses/compact: %q", codexHeaderTurnState, got)
 	}
@@ -147,10 +143,9 @@ func TestCodexExecutorCompactUsesCompactOnlyBodyFields(t *testing.T) {
 	if got := gotHeaders.Get(codexHeaderOfficialSessionID); got == "" {
 		t.Fatalf("%s should be present on responses/compact", codexHeaderOfficialSessionID)
 	}
-	if got := gotHeaders.Get(codexHeaderInstallationID); got == "" {
-		t.Fatalf("%s should be present on responses/compact", codexHeaderInstallationID)
+	if got := gotHeaders.Get(codexHeaderInstallationID); got != "" {
+		t.Fatalf("%s must not be synthesized on responses/compact", codexHeaderInstallationID)
 	}
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "installation_id", gotHeaders.Get(codexHeaderInstallationID))
 }
 
 func TestCodexExecutorCompactPrunesOldContextAfterContextLengthError(t *testing.T) {
@@ -300,132 +295,5 @@ func TestCodexExecutorCompactPreservesServiceTierForOptedInChatGPTAuth(t *testin
 	}
 	if got := gjson.GetBytes(gotBody, "service_tier").String(); got != "priority" {
 		t.Fatalf("service_tier = %q, want priority for opted-in ChatGPT auth; body=%s", got, gotBody)
-	}
-}
-
-func TestCodexExecutorCompactAdvancesWindowGenerationForSession(t *testing.T) {
-	resetCodexWindowStateStore()
-
-	firstReq, err := http.NewRequestWithContext(
-		contextWithGinHeaders(map[string]string{codexHeaderSessionID: "conv-1"}),
-		http.MethodPost,
-		"https://example.com/responses",
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("NewRequestWithContext() error: %v", err)
-	}
-	applyCodexHeaders(firstReq, nil, "oauth-token", true, nil)
-	if got := firstReq.Header.Get(codexHeaderWindowID); got != "conv-1:0" {
-		t.Fatalf("initial %s = %q, want %q", codexHeaderWindowID, got, "conv-1:0")
-	}
-
-	var compactWindowID string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		compactWindowID = r.Header.Get(codexHeaderWindowID)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response.compaction","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
-	}))
-	defer server.Close()
-
-	executor := NewCodexExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{
-		"base_url": server.URL,
-		"api_key":  "test",
-	}}
-	ctx := contextWithGinHeaders(map[string]string{
-		codexHeaderSessionID: "conv-1",
-	})
-
-	request := cliproxyexecutor.Request{
-		Model:   "gpt-5.4",
-		Payload: []byte(`{"model":"gpt-5.4","input":"hello"}`),
-	}
-
-	if _, err := executor.Execute(ctx, auth, request, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FromString("openai-response"),
-		Alt:          "responses/compact",
-		Stream:       false,
-	}); err != nil {
-		t.Fatalf("compact Execute error: %v", err)
-	}
-
-	if compactWindowID != "conv-1:0" {
-		t.Fatalf("compact %s = %q, want %q", codexHeaderWindowID, compactWindowID, "conv-1:0")
-	}
-
-	secondReq, err := http.NewRequestWithContext(
-		contextWithGinHeaders(map[string]string{codexHeaderSessionID: "conv-1"}),
-		http.MethodPost,
-		"https://example.com/responses",
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("NewRequestWithContext() error: %v", err)
-	}
-	applyCodexHeaders(secondReq, nil, "oauth-token", true, nil)
-	if got := secondReq.Header.Get(codexHeaderWindowID); got != "conv-1:1" {
-		t.Fatalf("post-compact %s = %q, want %q", codexHeaderWindowID, got, "conv-1:1")
-	}
-}
-
-func TestCodexExecutorCompactUsesTurnMetadataSessionIDWhenHeaderMissing(t *testing.T) {
-	resetCodexWindowStateStore()
-
-	var gotHeaders http.Header
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotHeaders = r.Header.Clone()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp_1","object":"response.compaction","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`))
-	}))
-	defer server.Close()
-
-	executor := NewCodexExecutor(&config.Config{})
-	auth := &cliproxyauth.Auth{Attributes: map[string]string{
-		"base_url": server.URL,
-		"api_key":  "test",
-	}}
-	ctx := contextWithGinHeaders(map[string]string{
-		codexHeaderTurnMetadata: `{"session_id":"turn-session-1","turn_id":"turn-1","sandbox":"none"}`,
-	})
-
-	_, err := executor.Execute(ctx, auth, cliproxyexecutor.Request{
-		Model:   "gpt-5.4",
-		Payload: []byte(`{"model":"gpt-5.4","input":"hello"}`),
-	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FromString("openai-response"),
-		Alt:          "responses/compact",
-		Stream:       false,
-	})
-	if err != nil {
-		t.Fatalf("compact Execute error: %v", err)
-	}
-
-	if got := gotHeaders.Get(codexHeaderOfficialSessionID); got != "turn-session-1" {
-		t.Fatalf("%s = %q, want %q", codexHeaderOfficialSessionID, got, "turn-session-1")
-	}
-	if got := gotHeaders.Get(codexHeaderWindowID); got != "turn-session-1:0" {
-		t.Fatalf("%s = %q, want %q", codexHeaderWindowID, got, "turn-session-1:0")
-	}
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "session_id", "turn-session-1")
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "turn_id", "turn-1")
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "request_kind", codexCompactionRequestKind)
-	assertCodexTurnMetadataString(t, gotHeaders.Get(codexHeaderTurnMetadata), "window_id", gotHeaders.Get(codexHeaderWindowID))
-
-	nextReq, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		"https://example.com/responses",
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("NewRequestWithContext() error: %v", err)
-	}
-	applyCodexHeaders(nextReq, nil, "oauth-token", true, nil)
-	if got := nextReq.Header.Get(codexHeaderOfficialSessionID); got != "turn-session-1" {
-		t.Fatalf("next %s = %q, want %q", codexHeaderOfficialSessionID, got, "turn-session-1")
-	}
-	if got := nextReq.Header.Get(codexHeaderWindowID); got != "turn-session-1:1" {
-		t.Fatalf("next %s = %q, want %q", codexHeaderWindowID, got, "turn-session-1:1")
 	}
 }
